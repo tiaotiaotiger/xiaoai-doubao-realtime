@@ -1,0 +1,18 @@
+services:
+  doubao:
+    build: .
+    image: xiaoai-doubao-realtime:local
+    container_name: xiaoai-doubao-realtime
+    restart: unless-stopped
+    ports:
+      - "4399:4399"
+      - "4398:4398"
+    environment:
+      - LAN_IP=192.168.31.111
+    volumes:
+      - ./:/srv/doubao
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

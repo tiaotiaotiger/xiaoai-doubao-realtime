@@ -199,6 +199,7 @@ KNOWN_ARTISTS = {
     "张宇", "郑智化", "姜育恒", "苏芮", "孟庭苇", "卓依婷", "阿杜", "光良", "品冠",
     "杨宗纬", "萧敬腾", "潘玮柏", "吴克群", "张震岳", "热狗", "庞龙", "郑源", "欢子",
     "孙露", "雷婷", "谭艳", "陈瑞", "冷漠", "庄心妍", "海来阿木", "王琪", "云菲菲",
+    "后弦", "东来东往", "水木年华", "零点乐队", "黑豹", "唐朝", "崔健", "汪峰",
     "taylor swift", "adele", "justin bieber", "ed sheeran", "coldplay", "linkin park",
     "michael jackson", "westlife", "backstreet boys", "maroon 5", "bruno mars",
 }
@@ -608,9 +609,22 @@ PLAY_STATE = PlaybackSessionState()
 # ==================== 本地毫秒级意图识别引擎 ====================
 def clean_utterance(text: str) -> str:
     s = (text or "").strip()
+    s = re.sub(r"^(小爱同学|你好小爱|豆包豆包|你好豆包|豆包)[，,、\s]*", "", s)
     s = re.sub(r"^(在我|在喔|在呢|带我|在哪|算了|不用了|换一个|帮我|请帮我|给我)[，,\s]*", "", s)
     s = re.sub(r"[。！？!?，,、]+$", "", s).strip()
     return s
+
+
+def _canonical_artist(name: str) -> str:
+    """把 ASR 多出来的尾音裁掉，例如“后弦扣弦” -> “后弦”。"""
+    raw = (name or "").strip()
+    if not raw:
+        return ""
+    hits = [a for a in KNOWN_ARTISTS if raw.casefold().startswith(a) and len(raw) - len(a) <= 4]
+    if hits:
+        hits.sort(key=len, reverse=True)
+        return hits[0]
+    return raw if MEMORY.is_known_artist(raw) else ""
 
 
 def _detect_artist_in_text(text: str) -> str:
@@ -671,6 +685,8 @@ def parse_music_intent(raw_text: str) -> Optional[MusicIntent]:
         s,
     )
     if not play_trigger:
+        return None
+    if re.search(r"(笑话|段子|故事|谜语|脑筋急转弯|诗|新闻|天气|建议|成语|绕口令)", play_trigger.group(1)) and not re.search(r"(歌|曲|音乐)", play_trigger.group(1)):
         return None
 
     body = play_trigger.group(1).strip()
@@ -774,7 +790,7 @@ def parse_music_intent(raw_text: str) -> Optional[MusicIntent]:
                 action="play", mode="artist_collection", raw_text=raw_text,
                 query=f"{left}的歌", artist=left, search_keyword=f"{left} 经典歌曲合集",
             )
-        artist = left
+        artist = _canonical_artist(left) or left
         song = right
     else:
         det = _detect_artist_in_text(body)
@@ -782,7 +798,12 @@ def parse_music_intent(raw_text: str) -> Optional[MusicIntent]:
             artist = det
             song = body[len(det):].lstrip(" -—的").strip()
 
-    song_clean = re.sub(r"(?:原唱|原版|翻唱|完整版|dj版|DJ版|现场版|live版|伴奏|纯音乐)$", "", song, flags=re.IGNORECASE).strip() or song
+    song_clean = re.sub(
+        r"(?:原唱|原版|翻唱|完整版|dj版|DJ版|现场版|live版|伴奏|纯音乐|这首歌|那首歌|歌曲|音乐)$",
+        "",
+        song,
+        flags=re.IGNORECASE,
+    ).strip() or song
     kw = f"{artist} {song_clean}".strip() if artist else song_clean
     if version_pref == "cover":
         kw = f"{kw} 翻唱"
@@ -796,6 +817,60 @@ def parse_music_intent(raw_text: str) -> Optional[MusicIntent]:
         query=f"{artist} {song_clean}".strip() if artist else song_clean,
         artist=artist, song=song_clean, search_keyword=kw, version_pref=version_pref,
     )
+
+
+def music_followup_context(user_text: str, reply: str, prev: Optional[dict] = None) -> Optional[dict]:
+    """豆包询问想听哪首歌或列出歌单后，记录上下文，便于识别随后直接说出的歌名。"""
+    titles = re.findall(r"《([^》]{1,20})》", reply)
+    asks = bool(re.search(r"(想听|要听|听|播放|放)(哪|什么|哪个|点什么)|哪首|哪一首|什么歌", reply))
+    music_topic = bool(re.search(r"(歌|曲|音乐|专辑|歌手|听)", user_text + reply))
+    if not (asks and music_topic) and not (titles and re.search(r"(歌|曲|音乐|专辑|歌手)", user_text + reply)):
+        return None
+    artist = _detect_artist_in_text(user_text) or _detect_artist_in_text(reply) or (prev or {}).get("artist", "")
+    if not titles and prev:
+        titles = prev.get("titles", [])
+    return {"artist": artist, "titles": titles, "asks": asks}
+
+
+def resolve_music_followup(text: str, ctx: Optional[dict]) -> str:
+    """把点歌对话中直接说出的歌名补全成“播放歌手的歌名”。"""
+    if not ctx:
+        return ""
+    s = re.sub(r"[。！？!?，,、《》\s]+", "", text or "")
+    if not s or len(s) > 24:
+        return ""
+    artist = ctx.get("artist", "")
+    titles = ctx.get("titles", [])
+
+    def build(song: str) -> str:
+        if artist and artist not in song:
+            return f"播放{artist}的{song}"
+        return f"播放{song}"
+
+    if titles:
+        for t in sorted(titles, key=len, reverse=True):
+            if t in s and len(s) <= len(t) + 8 and not re.search(r"(什么|谁|哪|怎么|为什么|歌词|介绍)", s):
+                return build(t)
+        m = re.search(r"第([一二三四五六七八九十1-9])(首|个|曲)", s)
+        if m:
+            idx = "一二三四五六七八九十".find(m.group(1))
+            idx = idx if idx >= 0 else int(m.group(1)) - 1
+            if idx < len(titles):
+                return build(titles[idx])
+        if re.fullmatch(r"(随便|都可以|都行|你定|你选|随便来一首|随便放一首|随机)(吧|一首)?", s):
+            return build(random.choice(titles))
+
+    if not ctx.get("asks"):
+        return ""
+    if re.search(r"(什么|哪些|哪一些|哪首|哪个|谁|怎么|为什么|吗|呢|介绍|歌词|有没有|还有|不要|不用|算了|不想|别)", s):
+        return ""
+    song = re.sub(r"^(那就|就|那|嗯|好的|好|我要|我想|要|想|听|选|来|是)+", "", s)
+    song = re.sub(r"(这首歌|这首|吧|啊|呀)+$", "", song)
+    if len(song) < 2 or len(song) > 15:
+        return ""
+    if re.fullmatch(r"(随便|都可以|都行|你定|你选|随机)", song):
+        return f"播放{artist}的歌" if artist else "播放音乐"
+    return build(song)
 
 
 def extract_song_query(text: str) -> str:
@@ -839,6 +914,8 @@ def is_utterance_complete(text: str) -> tuple[bool, float]:
 
 # ==================== HTTP 流式代理（首段预缓冲 0ms 吐出 + 连接复用 + Range 完整支持） ====================
 def get_lan_ip() -> str:
+    if os.environ.get("LAN_IP"):
+        return os.environ["LAN_IP"]
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("192.168.0.1", 80))
@@ -2145,13 +2222,55 @@ def _preload_next_track_bg(queue: list[dict], next_idx: int, intent: MusicIntent
 
 
 # ==================== YouTube 备用检索（连接池 + 预缓冲复用） ====================
+YT_COOKIES_FILE = os.path.join(BASE_DIR, "youtube_cookies.txt")
+_YT_AUTH_UNTIL = 0.0
+
+
+class _YtLogger:
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        text = str(msg)
+        if any(k in text for k in ("Sign in to confirm", "not a bot", "confirm you’re not a bot", "confirm you're not a bot")):
+            global _YT_AUTH_UNTIL
+            _YT_AUTH_UNTIL = time.time() + 1800.0
+            _record_source_stat("yt", False, rate_limited=True)
+            print("YouTube 需要登录验证，已暂停备用源 30 分钟。可把浏览器导出的 youtube_cookies.txt 放到项目目录后重启。", flush=True)
+            return
+        if text.startswith("ERROR:"):
+            print(f"YouTube: {text[6:].strip()[:160]}", flush=True)
+
+
+def _yt_base_opts() -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "logger": _YtLogger(),
+        "nocheckcertificate": True,
+        "geo_bypass": True,
+    }
+    if os.path.isfile(YT_COOKIES_FILE) and os.path.getsize(YT_COOKIES_FILE) > 32:
+        opts["cookiefile"] = YT_COOKIES_FILE
+    return opts
+
+
 def _youtube_lookup(intent: MusicIntent, fast: bool, trace: Optional[PerfTrace] = None) -> Optional[PlayResult]:
+    global _YT_AUTH_UNTIL
+    if time.time() < _YT_AUTH_UNTIL:
+        return None
     t0 = time.monotonic()
     kw = intent.search_keyword
     if intent.mode == "single" and len(kw) <= 4:
         kw = f"{kw} 官方MV"
 
-    flat_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 7}
+    flat_opts = {**_yt_base_opts(), "extract_flat": True, "socket_timeout": 7}
     if fast:
         flat_opts.update(extractor_retries=0, extractor_args={"youtubetab": {"skip": ["webpage"]}})
 
@@ -2190,18 +2309,13 @@ def _youtube_lookup(intent: MusicIntent, fast: bool, trace: Optional[PerfTrace] 
 
     t1 = time.monotonic()
     stream_opts = {
-        "quiet": True,
-        "no_warnings": True,
+        **_yt_base_opts(),
         "noplaylist": True,
-        "format": "bestaudio[ext=m4a][protocol=https]/bestaudio[ext=m4a]/bestaudio/best",
-        "js_runtimes": {"node": {}},
+        "format": "bestaudio[ext=m4a][protocol=https]/bestaudio[acodec^=mp4a][protocol=https]/bestaudio[ext=m4a]/bestaudio/best",
         "socket_timeout": 8,
     }
     if fast:
-        stream_opts.update(
-            socket_timeout=6, extractor_retries=0,
-            extractor_args={"youtube": {"player_skip": ["configs", "initial_data"], "skip": ["dash"]}},
-        )
+        stream_opts.update(socket_timeout=6, extractor_retries=0)
     try:
         with yt_dlp.YoutubeDL(stream_opts) as ydl:
             info = ydl.extract_info(target_url, download=False)
@@ -2238,7 +2352,13 @@ def _youtube_lookup(intent: MusicIntent, fast: bool, trace: Optional[PerfTrace] 
                 search_time=search_time, parse_time=parse_time,
                 first_byte_time=0.0, token=token,
             )
-    except Exception:
+    except Exception as exc:
+        err = str(exc)
+        if any(k in err for k in ("Sign in to confirm", "not a bot")):
+            _YT_AUTH_UNTIL = time.time() + 1800.0
+            _record_source_stat("yt", False, rate_limited=True)
+        else:
+            print(f"YouTube 解析失败: {type(exc).__name__}", flush=True)
         return None
 
 
@@ -2285,6 +2405,7 @@ ARTIST_SONGS_CATALOG: dict[str, list[str]] = {
     "许嵩": ["清明雨上", "素颜", "断桥残雪", "玫瑰花的葬礼", "有何不可", "庐州月", "灰色头像", "多余的解释"],
     "五月天": ["倔强", "突然好想你", "知足", "温柔", "恋爱ing", "干杯", "后来的我们", "拥抱", "你不是真正的快乐"],
     "刀郎": ["驼铃", "2002年的第一场雪", "冲动的惩罚", "西海情歌", "情人", "罗刹海市", "披着羊皮的狼", "手心里的温柔", "花妖"],
+    "后弦": ["西厢", "窗台", "哭笑不得", "你还记得我吗", "北京北京", "当爱已成往事", "最美"],
 }
 
 _TRAD_TO_SIMP = str.maketrans("戰殤傷鄉愛戀風聽夢紅藍髮與離別陳張劉鄧學倫傑華東無為這說嗎麼", "战殇伤乡爱恋风听梦红蓝发与离别陈张刘邓学伦杰华东无为这说吗么")
@@ -2625,9 +2746,12 @@ def _resolve_intent_sync(
     if trace:
         trace.fallback_reason = fb_reason
     yt_target = corrected_intent or intent
+    if time.time() < _YT_AUTH_UNTIL:
+        print(f"B站未命中 [{yt_target.mode}:{yt_target.search_keyword}] (reason={fb_reason})，YouTube 备用源当前不可用", flush=True)
+        return None, candidates, []
     print(f"B站未命中 [{yt_target.mode}:{yt_target.search_keyword}] (reason={fb_reason})，切换 YouTube 备用源", flush=True)
     yt_res = _youtube_lookup(yt_target, fast=True, trace=trace)
-    if not yt_res and not (cancel_evt and cancel_evt.is_set()):
+    if not yt_res and time.time() >= _YT_AUTH_UNTIL and not (cancel_evt and cancel_evt.is_set()):
         yt_res = _youtube_lookup(yt_target, fast=False, trace=trace)
     if yt_res and yt_res.ok:
         if trace:

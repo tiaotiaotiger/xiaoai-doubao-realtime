@@ -2,6 +2,8 @@
 config.json
 .env
 askpass.bat
+youtube_cookies.txt
+cookie_raw.txt
 
 # 日志与运行缓存
 *.log
@@ -15,3 +17,7 @@ __pycache__/
 models/
 firmware/
 Amlogic_Flash_Tool*/
+
+xiaohe_voices/
+music_state.json
+music_index.json

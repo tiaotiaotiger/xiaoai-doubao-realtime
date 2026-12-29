@@ -25,6 +25,7 @@ import numpy as np
 import sherpa_onnx
 import websockets
 
+import amap_nav
 import music_player
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -68,24 +69,63 @@ VOLC = CFG["volcengine"]
 AST = CFG["assistant"]
 SRV = CFG["server"]
 
-APP_ID = VOLC["app_id"]
-ACCESS_TOKEN = VOLC["access_token"]
+API_KEY = VOLC.get("api_key", "")
+APP_ID = VOLC.get("app_id", "")
+ACCESS_TOKEN = VOLC.get("access_token", "")
 RESOURCE_ID = VOLC.get("resource_id", "volc.speech.dialog")
 APP_KEY = VOLC.get("app_key", "PlgvMymc7f3tQnJ6")
 WS_URL = VOLC.get("ws_url", "wss://openspeech.bytedance.com/api/v3/realtime/dialogue")
+MODEL = VOLC.get("model", "1.2.1.1")
+
+
+def build_auth_headers() -> dict:
+    headers = {
+        "X-Api-Resource-Id": RESOURCE_ID,
+        "X-Api-App-Key": APP_KEY,
+        "X-Api-Connect-Id": str(uuid.uuid4()),
+    }
+    if API_KEY:
+        headers["X-Api-Key"] = API_KEY
+    else:
+        headers["X-Api-App-ID"] = APP_ID
+        headers["X-Api-Access-Key"] = ACCESS_TOKEN
+    return headers
+
 
 WEBSEARCH = VOLC.get("websearch", {})
 WEBSEARCH_API_KEY = WEBSEARCH.get("api_key", "")
 WEBSEARCH_TYPE = WEBSEARCH.get("type", "web_custom_api")
+WEBSEARCH_ENABLED = bool(WEBSEARCH.get("enabled", False) and WEBSEARCH_API_KEY and not WEBSEARCH_API_KEY.startswith("YOUR_"))
 
 USER_LOCATION = AST.get("user_location", "中国北京")
 BOT_NAME = AST.get("bot_name", "小何")
 SYSTEM_ROLE = (
-    f"你是{BOT_NAME}，是家里小爱音箱上的智能语音助手。回答简洁、自然、口语化，像朋友聊天一样。"
-    f"默认只用一两句话简短回答，不要长篇大论，除非用户明确要求详细解释。"
+    f"你是{BOT_NAME}，是家里小爱音箱上的智能语音助手。"
+    f"必须极简口语：默认只回答一两句，每轮最多大约四十字，不铺垫、不解释、不举例、不展开百科或历史。"
+    f"只有用户明确说「详细讲」「展开说说」时才可以多说几句。"
     f"当用户要听歌、点歌或提到歌名时，绝不要主动念歌词、介绍歌曲、介绍歌手或发表感想，只简短回复“好的”。"
-    f"用户当前位于{USER_LOCATION}，当用户询问天气、气温、穿搭或本地信息且未指定城市时，请默认直接联网查询并回答{USER_LOCATION}的情况，不要默认查询北京。"
 )
+if WEBSEARCH_ENABLED:
+    SYSTEM_ROLE += (
+        f"用户当前位于{USER_LOCATION}。"
+        f"联网搜索仅用于天气、气温、穿搭、路况、出行路线、新闻时事、股价，或用户明确要求查最新信息的问题；"
+        f"闲聊、常识、历史、百科、人物介绍不要搜索，直接用一两句话回答。"
+        f"搜到结果后只提炼一句结论来说，不要把搜索内容逐条念出来。"
+        f"未指定城市时，默认查询并回答{USER_LOCATION}的情况，不要默认查询北京。"
+    )
+else:
+    SYSTEM_ROLE += f"用户当前位于{USER_LOCATION}。你目前无法联网查询实时信息，遇到天气、新闻、股价等实时问题时，请如实说明暂时查不到，不要编造数据。"
+NAV = amap_nav.AmapNav(CFG.get("amap", {}))
+HOME_ADDRESS = AST.get("home_address", "")
+if HOME_ADDRESS:
+    SYSTEM_ROLE += (
+        f"用户的家在{HOME_ADDRESS}。当用户询问怎么去某个地方、路线、导航或出行方式且没有说明出发地时，"
+        f"默认从{HOME_ADDRESS}出发，直接联网查询并给出具体路线，包括乘坐的地铁或公交线路、换乘站和大致耗时，不要反问出发地。"
+        f"如果用户明确说了其他出发地，就按用户说的出发地规划。"
+        f"询问附近的餐厅、医院、商场等地点时，也默认以{HOME_ADDRESS}为中心。"
+        f"{AST.get('home_transit', '')}"
+        f"规划路线时必须依据搜索结果，逐段核对线路和换乘站，不要凭印象编造线路，也不要报具体经过几站。"
+    )
 SPEAKING_STYLE = AST.get("speaking_style", "语气自然、友好、简洁明快。")
 SPEAKER = VOLC.get("speaker", "zh_female_xiaohe_jupiter_bigtts")
 XIAOHE_VOICE_DIR = os.path.join(BASE_DIR, "xiaohe_voices")
@@ -93,7 +133,31 @@ XIAOHE_DYN_CACHE_DIR = os.path.join(XIAOHE_VOICE_DIR, "dyn_cache")
 HELLO_PCM_PATH = os.path.join(BASE_DIR, AST.get("hello_pcm_path", "hello_xiaohe_zai.pcm"))
 SAY_HELLO = ""
 SESSION_IDLE_TIMEOUT = float(AST.get("session_idle_timeout", 25.0))
+ECHO_GUARD_SEC = float(AST.get("echo_guard_sec", 0.8))
+# 句尾继续上传静音，略长于 ASR end_smooth_window_ms=2000，便于豆包断句；之后的空闲静音不再消耗 token
+SPEECH_HANGOVER_SEC = float(AST.get("speech_hangover_sec", 2.2))
 MODELS_DIR = os.path.normpath(os.path.join(BASE_DIR, SRV.get("models_dir", "./models")))
+
+VOICE_BANK_TEXTS = {
+    "zai": "在",
+    "haode": "好的",
+    "connected": "已连接",
+    "meizhaodao": "抱歉，没有找到",
+    "zanshimeizhaodao": "暂时没有找到",
+    "jiazai_shibai": "加载失败了",
+    "yijingzanting": "已经暂停",
+    "yijingtingzhi": "已经停止",
+    "timer_30m": "好，半个小时后帮你关掉",
+    "timer_60m": "好，一个小时后帮你关掉",
+    "danquxunhuan": "已切换为单曲循环",
+    "suijibofang": "已切换为随机播放",
+    "shunxubofang": "已切换为顺序播放",
+    "no_seek": "这首歌暂时不支持跳转",
+    "no_next_single": "现在只有这一首歌，想听别的可以告诉我歌名",
+    "no_collection": "还没有播放过合集",
+    "no_song": "现在还没有在播放的歌",
+    "no_history": "还没有播放记录",
+}
 
 # ==================== 协议常量 ====================
 PROTOCOL_VERSION = 0x1
@@ -121,6 +185,7 @@ EVT_FINISH_SESSION = 102
 EVT_SESSION_STARTED = 150
 EVT_SESSION_FINISHED = 152
 EVT_SESSION_FAILED = 153
+EVT_USAGE = 154
 EVT_TASK_REQUEST = 200
 EVT_SAY_HELLO = 300
 EVT_TTS_RESPONSE = 352
@@ -291,6 +356,67 @@ class AudioStageStat:
         return f"f={self.frames},avgR={avg_rms:.1f},maxR={self.max_rms:.1f},pk={self.max_peak},nz={avg_nz:.0f}%"
 
 
+# 火山引擎豆包端到端实时语音：元/百万 token（后付费）
+TOKEN_PRICE_PER_MILLION = {
+    "input_text_tokens": 10.0,
+    "input_audio_tokens": 80.0,
+    "cached_text_tokens": 5.0,
+    "cached_audio_tokens": 5.0,
+    "output_text_tokens": 80.0,
+    "output_audio_tokens": 300.0,
+}
+USAGE_TOKEN_KEYS = tuple(TOKEN_PRICE_PER_MILLION.keys())
+MIC_FRAME_SEC = 2880 / 2 / 16000  # 16kHz s16le 2880 字节/帧 ≈ 90ms
+TTS_BYTES_PER_SEC = 24000 * 2  # 24kHz s16le
+
+
+def _fmt_cny(yuan: float) -> str:
+    if yuan <= 0:
+        return "¥0"
+    if yuan < 0.01:
+        return f"{yuan * 100:.2f}分"
+    return f"¥{yuan:.4f}"
+
+
+@dataclasses.dataclass
+class SessionUsage:
+    turns: int = 0
+    tts_out_bytes: int = 0
+    official: dict = dataclasses.field(default_factory=lambda: {k: 0 for k in USAGE_TOKEN_KEYS})
+    saw_official: bool = False
+
+    def add_official(self, payload: dict):
+        blob = payload.get("usage") if isinstance(payload.get("usage"), dict) else payload
+        self.turns += 1
+        self.saw_official = True
+        for k in USAGE_TOKEN_KEYS:
+            self.official[k] += int(blob.get(k) or 0)
+
+    def format_report(self, uploaded_frames: int = 0) -> str:
+        if self.saw_official:
+            total = sum(self.official.values())
+            cost = sum(
+                self.official[k] * TOKEN_PRICE_PER_MILLION[k] / 1_000_000
+                for k in USAGE_TOKEN_KEYS
+            )
+            parts = " ".join(f"{k.replace('_tokens', '')}={self.official[k]}" for k in USAGE_TOKEN_KEYS)
+            return (
+                f"💰 本轮用量(服务端) turns={self.turns} {parts} "
+                f"合计={total} token 约{_fmt_cny(cost)}"
+            )
+        in_sec = uploaded_frames * MIC_FRAME_SEC
+        out_sec = self.tts_out_bytes / TTS_BYTES_PER_SEC if TTS_BYTES_PER_SEC else 0.0
+        in_tok = int(round(in_sec * 6.25))
+        out_tok = int(round(out_sec * 25.0))
+        cost = in_tok * 80 / 1_000_000 + out_tok * 300 / 1_000_000
+        return (
+            f"💰 本轮用量(预计量) "
+            f"上传人声={in_sec:.1f}s≈{in_tok}token "
+            f"小何出声={out_sec:.1f}s≈{out_tok}token "
+            f"音频合计≈{in_tok + out_tok} token 约{_fmt_cny(cost)}"
+        )
+
+
 @dataclasses.dataclass
 class WakeupDiag:
     session_seq: int
@@ -312,12 +438,14 @@ class WakeupDiag:
     ring_replayed_frames: int = 0
     ring_dropped_frames: int = 0
     uploaded_frames: int = 0
+    skip_upload_frames: int = 0
     raw_stat: AudioStageStat = dataclasses.field(default_factory=AudioStageStat)
     filtered_stat: AudioStageStat = dataclasses.field(default_factory=AudioStageStat)
     uploaded_stat: AudioStageStat = dataclasses.field(default_factory=AudioStageStat)
     raw_asr_text: str = ""
     cleaned_asr_text: str = ""
     mic_recovered: bool = False
+    usage: SessionUsage = dataclasses.field(default_factory=SessionUsage)
 
     def diagnose_idle_reason(self) -> str:
         if self.mic_total_frames == 0:
@@ -346,7 +474,8 @@ class WakeupDiag:
             f"first_mic={rel(self.t_first_mic)} first_up={rel(self.t_first_upload)} "
             f"first_speech={rel(self.t_first_speech)} interim={rel(self.t_first_interim)} final={rel(self.t_first_final)} | "
             f"frames(tot={self.mic_total_frames},speech={self.mic_speech_frames},silent={self.mic_silent_frames},"
-            f"echo_cut={self.echo_filtered_frames},ring={self.ring_replayed_frames}/drop={self.ring_dropped_frames},up={self.uploaded_frames}) | "
+            f"echo_cut={self.echo_filtered_frames},skip={self.skip_upload_frames},"
+            f"ring={self.ring_replayed_frames}/drop={self.ring_dropped_frames},up={self.uploaded_frames}) | "
             f"raw[{self.raw_stat.fmt()}] filt[{self.filtered_stat.fmt()}] up[{self.uploaded_stat.fmt()}] "
             f"recover={self.mic_recovered} diag={diag}"
         )
@@ -366,11 +495,26 @@ class DoubaoBridge:
         self.in_session = False
         self._connecting_session = False
         self.is_bot_speaking = False
+        self._playing_chunk = False
+        self._play_gen = 0
+        self._drop_tts = False
+        self._nav_state = ""  # "" / "lookup" / "speak"
+        self._nav_buffer: list[bytes] = []
+        self._nav_buffer_ended = False
+        self._nav_task: asyncio.Task | None = None
+        self._nav_last: amap_nav.NavIntent | None = None
+        self._music_ctx: dict | None = None
+        self._nav_reply_id = ""
+        self._nav_text = ""
         self._interrupt_flag = False
+        self._led_state = "off"
+        self._led_gen = 0
+        self._led_lock = asyncio.Lock()
         self._last_xiaoai_wakeup = 0.0
         self._native_ignore_until = 0.0  # 转交酷狗/米家后短时忽略底层回传的假唤醒事件
         self.playback_end_time = 0.0  # 精确追踪音箱喇叭实际播完的时间戳（防回声）
         self.last_activity = 0.0
+        self._speech_hangover_until = 0.0
         self.audio_in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=240)
         self.audio_out_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=400)
         # 扩容至 100 帧 (~9.0秒，仅 ~280KB 内存，不落盘)，彻底防止豆包建连 3~5 秒期间把用户刚说完的指令挤出丢弃！
@@ -456,6 +600,41 @@ class DoubaoBridge:
         finally:
             self.pending_rpc.pop(req_id, None)
 
+    def _set_led(self, state: str):
+        """对齐原厂小爱对话灯环：listen=聆听星幻 / think=思考转圈 / speak=说话炫彩 / off=熄灭。"""
+        if state != "off" and not self.in_session:
+            return
+        if state == self._led_state:
+            return
+        self._led_state = state
+        self._led_gen += 1
+        asyncio.create_task(self._apply_led(state, self._led_gen))
+
+    async def _apply_led(self, state: str, gen: int):
+        async with self._led_lock:
+            if gen != self._led_gen or self.xiaoai_ws is None:
+                return
+            if state == "off":
+                cmd = (
+                    "ubus -t 1 call led shut '{\"L\":1}' >/dev/null 2>&1; "
+                    "ubus -t 1 call led shut '{\"L\":2}' >/dev/null 2>&1; "
+                    "ubus -t 1 call led shut '{\"L\":3}' >/dev/null 2>&1; "
+                    "ubus -t 1 call led shut_all >/dev/null 2>&1; "
+                    "/bin/show_led c >/dev/null 2>&1"
+                )
+            else:
+                led_id = {"listen": 1, "think": 2, "speak": 3}.get(state, 1)
+                cmd = f"/bin/show_led {led_id} >/dev/null 2>&1"
+            try:
+                await self.call_xiaoai_rpc("run_shell", cmd, timeout=3.0)
+            except Exception:
+                pass
+
+    async def _led_off_now(self):
+        self._led_state = "off"
+        self._led_gen += 1
+        await self._apply_led("off", self._led_gen)
+
     def _cancel_local_voice(self):
         """立即打断当前正在播报的小何本地提示语音"""
         self._voice_cancel_seq += 1
@@ -520,15 +699,16 @@ class DoubaoBridge:
             return
         # 按 2400 字节 (50ms @ 24kHz 16-bit) 实时节奏流式推送，避免音箱缓冲区积压导致无法秒打断
         chunk_size = 2400
+        gen = self._play_gen
         for i in range(0, len(pcm_bytes), chunk_size):
-            if not self.in_session or self._interrupt_flag:
+            if not self.in_session or self._interrupt_flag or gen != self._play_gen:
                 return
             chunk = pcm_bytes[i:i + chunk_size]
             now = time.monotonic()
             # 最多只提前推送 120ms 到音箱缓冲，确保随时打断能在 100ms 内静音
             if self.playback_end_time > now + 0.12:
                 await asyncio.sleep(self.playback_end_time - now - 0.12)
-                if not self.in_session or self._interrupt_flag:
+                if not self.in_session or self._interrupt_flag or gen != self._play_gen:
                     return
                 now = time.monotonic()
             self.playback_end_time = max(now, self.playback_end_time) + (len(chunk) / 48000.0)
@@ -540,10 +720,19 @@ class DoubaoBridge:
         if self._pending_cmd_type:
             return False
         # 结合 0.348s 单字“在”精准设置 0.22s 尾音保护期，既防自身“在”字回录又不吞用户紧接着说的第一句话
-        return (not self._interrupt_flag) and (self.is_bot_speaking or (time.monotonic() < self.playback_end_time + 0.22))
+        if self._interrupt_flag:
+            return False
+        return (
+            self.is_bot_speaking
+            or self._playing_chunk
+            or not self.audio_out_queue.empty()
+            or (time.monotonic() < self.playback_end_time + ECHO_GUARD_SEC)
+        )
 
     async def interrupt_speaking(self, trigger_kw: str):
         print(f"✋ 检测到打断词 [{trigger_kw}]，瞬间停止豆包播报！", flush=True)
+        self._play_gen += 1
+        self._drop_tts = self.is_bot_speaking
         self._interrupt_flag = True
         self.is_bot_speaking = False
         self.playback_end_time = 0.0
@@ -564,6 +753,8 @@ class DoubaoBridge:
         except Exception:
             pass
         self._interrupt_flag = False
+        if self.in_session:
+            self._set_led("listen")
 
     async def start_doubao_session(self, keyword: str):
         if self.in_session:
@@ -574,7 +765,12 @@ class DoubaoBridge:
         self._connecting_session = True
         now = time.monotonic()
         self.last_activity = now
+        self._speech_hangover_until = 0.0
         self.is_bot_speaking = False
+        self._drop_tts = False
+        self._reset_nav()
+        self._nav_last = None
+        self._music_ctx = None
         self._interrupt_flag = False
         self.playback_end_time = 0.0
         self._last_asr_text = ""
@@ -598,6 +794,7 @@ class DoubaoBridge:
 
         print(f"🔥 唤醒成功 [seq={my_seq}|{keyword}]，0ms 本地极速应答 + 并行连接豆包...", flush=True)
         log_chat("system", f"唤醒成功（{keyword}）")
+        self._set_led("listen")
         if self._hello_pcm:
             hello_dur = len(self._hello_pcm) / 48000.0
             diag.t_hello_start = time.monotonic()
@@ -606,12 +803,7 @@ class DoubaoBridge:
             # 提前锁定 playback_end_time，确保采集端从 t=0ms 就开始过滤小何“在”回声，绝不逃逸！
             self.playback_end_time = diag.t_hello_end
             asyncio.create_task(self.play_pcm_to_xiaoai(self._hello_pcm))
-        headers = {
-            "X-Api-App-ID": APP_ID,
-            "X-Api-Access-Key": ACCESS_TOKEN,
-            "X-Api-Resource-Id": RESOURCE_ID,
-            "X-Api-App-Key": APP_KEY,
-        }
+        headers = build_auth_headers()
         try:
             ws = await websockets.connect(
                 WS_URL,
@@ -648,11 +840,8 @@ class DoubaoBridge:
                     "speaking_style": SPEAKING_STYLE,
                     "extra": {
                         "input_mod": "keep_alive",
-                        "model": "1.2.1.1",
-                        "enable_volc_websearch": True,
-                        "volc_websearch_type": WEBSEARCH_TYPE,
-                        "volc_websearch_api_key": WEBSEARCH_API_KEY,
-                        "volc_websearch_result_count": 5,
+                        "model": MODEL,
+                        "enable_volc_websearch": WEBSEARCH_ENABLED,
                         "enable_music": False,
                     },
                 },
@@ -665,6 +854,14 @@ class DoubaoBridge:
                     },
                 },
             }
+            if WEBSEARCH_ENABLED:
+                if AST.get("location"):
+                    start_payload["dialog"]["location"] = AST["location"]
+                start_payload["dialog"]["extra"].update({
+                    "volc_websearch_type": WEBSEARCH_TYPE,
+                    "volc_websearch_api_key": WEBSEARCH_API_KEY,
+                    "volc_websearch_result_count": int(WEBSEARCH.get("result_count", 5)),
+                })
             await ws.send(build_json_frame(EVT_START_SESSION, start_payload, sid))
             raw = await asyncio.wait_for(ws.recv(), timeout=8.0)
             f = decode_frame(raw)
@@ -704,6 +901,7 @@ class DoubaoBridge:
         self.in_session = False
         self._connecting_session = False
         self.is_bot_speaking = False
+        self._reset_nav()
         ws = self.doubao_ws
         sid = self.session_id
         self.doubao_ws = None
@@ -728,9 +926,11 @@ class DoubaoBridge:
 
         if self._wakeup_diag and self._wakeup_diag.session_seq == cur_seq:
             print(self._wakeup_diag.format_summary(reason), flush=True)
+            print(self._wakeup_diag.usage.format_report(self._wakeup_diag.uploaded_frames), flush=True)
 
         self.kws.reset()
-        print(f"👋 豆包会话已结束 (seq={cur_seq}, {reason})，回到离线待机（0 Token 消耗）", flush=True)
+        await self._led_off_now()
+        print(f"👋 豆包会话已结束 (seq={cur_seq}, {reason})，已断开。此后待机 0 token。", flush=True)
 
     async def _doubao_send_loop(self, ws, sid: str, my_seq: int):
         diag = self._wakeup_diag if (self._wakeup_diag and self._wakeup_diag.session_seq == my_seq) else None
@@ -767,7 +967,11 @@ class DoubaoBridge:
         try:
             while self.in_session and self._session_seq == my_seq:
                 pcm = await self.audio_out_queue.get()
-                await self.play_pcm_to_xiaoai(pcm)
+                self._playing_chunk = True
+                try:
+                    await self.play_pcm_to_xiaoai(pcm)
+                finally:
+                    self._playing_chunk = False
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -875,12 +1079,7 @@ class DoubaoBridge:
         hkey = hashlib.md5(text.encode("utf-8")).hexdigest()[:16]
         if hkey in self._dyn_voice_cache:
             return self._dyn_voice_cache[hkey]
-        headers = {
-            "X-Api-App-ID": APP_ID,
-            "X-Api-Access-Key": ACCESS_TOKEN,
-            "X-Api-Resource-Id": RESOURCE_ID,
-            "X-Api-App-Key": APP_KEY,
-        }
+        headers = build_auth_headers()
         chunks = []
         try:
             async with websockets.connect(WS_URL, additional_headers=headers, max_size=16 * 1024 * 1024) as ws:
@@ -894,7 +1093,7 @@ class DoubaoBridge:
                         "bot_name": BOT_NAME,
                         "system_role": "你是温柔亲切的台湾女生小何，像朋友在身边聊天一样自然、轻快、简短。",
                         "speaking_style": "台湾腔女声，自然温柔轻快，简短干脆，不要机械播报感。",
-                        "extra": {"input_mod": "keep_alive", "model": "1.2.1.1"},
+                        "extra": {"input_mod": "keep_alive", "model": MODEL},
                     },
                     "tts": {
                         "speaker": SPEAKER,
@@ -931,6 +1130,29 @@ class DoubaoBridge:
             print(f"⚠️ 小何动态语音合成失败: {type(e).__name__}", flush=True)
             return b""
 
+    async def _ensure_voice(self, key: str) -> bytes:
+        if key in self._voice_bank:
+            return self._voice_bank[key]
+        text = VOICE_BANK_TEXTS.get(key)
+        if not text:
+            return b""
+        pcm = await self._synth_xiaohe_dynamic(text)
+        if pcm:
+            self._voice_bank[key] = pcm
+            os.makedirs(XIAOHE_VOICE_DIR, exist_ok=True)
+            with open(os.path.join(XIAOHE_VOICE_DIR, f"{key}.pcm"), "wb") as fp:
+                fp.write(pcm)
+            if key == "zai" and not self._hello_pcm:
+                self._hello_pcm = pcm
+        return pcm
+
+    async def prepare_voice_bank(self):
+        for key in VOICE_BANK_TEXTS:
+            if key not in self._voice_bank and not await self._ensure_voice(key):
+                print(f"⚠️ 本地提示音 {key} 生成失败，稍后按需重试", flush=True)
+                return
+        print(f"🎙️ 本地提示音已就绪: {len(self._voice_bank)} 条", flush=True)
+
     async def speak_xiaohe(self, key_or_text: str, fallback_key: str = ""):
         """
         统一小何发声入口：
@@ -940,6 +1162,13 @@ class DoubaoBridge:
         彻底告别小米原厂 tts_play.sh！
         """
         if not key_or_text:
+            return
+        if key_or_text in VOICE_BANK_TEXTS:
+            pcm = await self._ensure_voice(key_or_text)
+            if not pcm and fallback_key:
+                pcm = self._voice_bank.get(fallback_key, b"")
+            if pcm:
+                await self.play_local_pcm_direct(pcm)
             return
         if key_or_text in self._voice_bank:
             await self.play_local_pcm_direct(self._voice_bank[key_or_text])
@@ -1107,7 +1336,7 @@ class DoubaoBridge:
         if not res or not res.ok:
             if intent.mode == "single":
                 print(f"⚠️ 单曲未命中 B站/YouTube，回退原生酷狗（绝不误播合集）: {intent.raw_text}", flush=True)
-                await self.forward_to_xiaoai_native(intent.raw_text)
+                await self.forward_to_xiaoai_native(intent.raw_text, announce=not announce_searching)
                 return {"ok": True, "source": "原生酷狗", "mode": intent.mode, "title": intent.query}
             print(f"⚠️ 未找到符合条件的{intent.mode}内容: {intent.search_keyword}", flush=True)
             asyncio.create_task(self.speak_xiaohe("meizhaodao", fallback_key="zanshimeizhaodao"))
@@ -1583,6 +1812,8 @@ class DoubaoBridge:
                 if self._pending_cmd_type == "free_music" and append:
                     _, dyn_delay = music_player.is_utterance_complete(self._pending_cmd_text)
                     delay = dyn_delay
+                elif self._pending_cmd_type == "native":
+                    delay = 0.45
                 t_w0 = time.monotonic()
                 if delay > 0:
                     await asyncio.sleep(delay)
@@ -1607,12 +1838,11 @@ class DoubaoBridge:
         intent = music_player.parse_music_intent(text)
         return intent is not None and intent.action == "play"
 
-    async def forward_to_xiaoai_native(self, text: str):
-        """极速将音乐播放（酷狗）、音量、闹钟、米家控制指令转交音箱底层执行"""
+    async def forward_to_xiaoai_native(self, text: str, announce: bool = True):
+        """将酷狗/音量/闹钟/米家指令转交音箱底层执行，播报走原厂小爱 TTS，小何不再跟读。"""
         print(f"🎵 极速转交音箱底层（酷狗/米家）: {text}", flush=True)
         log_chat("action", f"转交酷狗/米家执行：{text}")
-        # 6 秒内忽略音箱内部回传事件，并立即静默本地豆包播放队列
-        self._native_ignore_until = time.monotonic() + 6.0
+        self._native_ignore_until = time.monotonic() + 8.0
         self._interrupt_flag = True
         self.is_bot_speaking = False
         while not self.audio_out_queue.empty():
@@ -1620,18 +1850,36 @@ class DoubaoBridge:
                 self.audio_out_queue.get_nowait()
             except Exception:
                 break
-        # 1. 0 等待直接优先下发 ubus 播放指令（如果 mico_aivs_lab 正在运行则直接 0ms 触发，无需 sleep）
-        safe_payload = json.dumps({"nlp": 1, "nlp_text": text, "tts": 1}, ensure_ascii=False).replace("'", "'\\''")
-        cmd = f"ubus call mibrain ai_service '{safe_payload}' >/dev/null 2>&1 || (/etc/init.d/mico_aivs_lab start >/dev/null 2>&1; ubus call mibrain ai_service '{safe_payload}' >/dev/null 2>&1) &"
+        safe_payload = json.dumps(
+            {"nlp": 1, "nlp_execute": 1, "nlp_text": text, "tts": 1},
+            ensure_ascii=False,
+        ).replace("'", "'\\''")
+        cmd = (
+            f"ubus call mibrain ai_service '{safe_payload}' >/dev/null 2>&1 || "
+            f"(/etc/init.d/mico_aivs_lab start >/dev/null 2>&1; "
+            f"ubus call mibrain ai_service '{safe_payload}' >/dev/null 2>&1) &"
+        )
         asyncio.create_task(self.call_xiaoai_rpc("run_shell", cmd, timeout=5.0))
-        # 2. 同时后台异步关闭豆包会话，不阻塞酷狗起播
         cur_seq = self._session_seq
         asyncio.create_task(self.stop_doubao_session("forwarded_to_native", expected_seq=cur_seq))
 
     @staticmethod
     def _is_native_device_command(text: str) -> bool:
         pattern = r"(酷狗|播放|放一首|放首|放歌|来一首|来首|听.*歌|听听|换一首|下一首|上一首|暂停播放|继续播放|停止播放|声音大|声音小|大点声|小点声|音量|定.*闹钟|设.*闹钟|打开.*(灯|空调|电视|风扇|窗帘|扫地机|插座)|关闭.*(灯|空调|电视|风扇|窗帘|扫地机|插座))"
-        return bool(re.search(pattern, text))
+        if re.search(pattern, text):
+            return True
+        s = re.sub(r"[。！？!?，,\s]+", "", text)
+        if not WEBSEARCH_ENABLED and len(s) <= 16 and re.search(r"(天气|气温|会不会下雨|下雨吗|几度)", s) and not re.search(r"(为什么|原理)", s):
+            return True
+        if len(s) > 20 or re.search(r"(怎么|如何|为什么|什么|能不能|可以吗|吗$)", s):
+            return False
+        dev = r"(灯|空调|电视|风扇|电扇|窗帘|扫地机|扫地机器人|插座|净化器|加湿器|热水器|新风|洗衣机|投影仪|晾衣架|浴霸)"
+        extra = (
+            rf"(开|关|开启|关掉|关上|启动|停止|调)[^，。]*{dev}"
+            rf"|{dev}[^，。]*(打开|关闭|关掉|关上|开一下|关一下|调到|调成|调高|调低|调亮|调暗|度|模式)"
+            r"|(声音|大声|小声)(一点|点|些)|大声点|小声点|静音|闹钟|倒计时|提醒我"
+        )
+        return bool(re.search(extra, s))
 
     def _strip_wakeup_echo_prefix(self, text: str) -> str:
         """
@@ -1648,8 +1896,63 @@ class DoubaoBridge:
         )
         return m.group(1) if m else text
 
+    def _reset_nav(self):
+        if self._nav_task and not self._nav_task.done() and self._nav_task is not asyncio.current_task():
+            self._nav_task.cancel()
+        self._nav_task = None
+        self._nav_state = ""
+        self._nav_buffer = []
+        self._nav_buffer_ended = False
+        self._nav_reply_id = ""
+        self._nav_text = ""
+
+    def _start_nav(self, ws, intent: amap_nav.NavIntent, raw_text: str, my_seq: int):
+        self._reset_nav()
+        self._nav_state = "lookup"
+        self._nav_last = intent
+        self._set_led("think")
+        self._nav_task = asyncio.create_task(self._run_nav(ws, intent, raw_text, my_seq))
+
+    async def _run_nav(self, ws, intent: amap_nav.NavIntent, raw_text: str, my_seq: int):
+        try:
+            try:
+                text = await asyncio.wait_for(asyncio.to_thread(NAV.plan, intent, raw_text), timeout=8.0)
+            except Exception as e:
+                print(f"⚠️ 高德路线查询失败: {e}", flush=True)
+                text = ""
+            if my_seq != self._session_seq or self.doubao_ws is not ws or self._nav_state != "lookup":
+                return
+            self.last_activity = time.monotonic()
+            if not text:
+                print("⚠️ 高德未返回路线，改用豆包回答", flush=True)
+                self._nav_state = ""
+                for chunk in self._nav_buffer:
+                    self.audio_out_queue.put_nowait(chunk)
+                self.is_bot_speaking = bool(self._nav_buffer) and not self._nav_buffer_ended
+                self._nav_buffer = []
+                return
+            print(f"🗺️ 高德路线：{text}", flush=True)
+            log_chat("assistant", text)
+            self._nav_text = text
+            self._nav_state = "speak"
+            sid = self.session_id
+            await ws.send(build_json_frame(500, {"start": True, "content": text, "end": False}, sid))
+            await ws.send(build_json_frame(500, {"start": False, "content": "", "end": True}, sid))
+            await asyncio.sleep(6.0)
+            if self._nav_state == "speak" and my_seq == self._session_seq:
+                self._nav_state = ""
+                pcm = await self._synth_xiaohe_dynamic(text)
+                if pcm and my_seq == self._session_seq:
+                    self.audio_out_queue.put_nowait(pcm)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"⚠️ 路线播报异常: {e}", flush=True)
+            self._nav_state = ""
+
     async def _doubao_recv_loop(self, ws, my_seq: int):
         chat_buf = []
+        searched = False
         diag = self._wakeup_diag if (self._wakeup_diag and self._wakeup_diag.session_seq == my_seq) else None
         try:
             async for raw in ws:
@@ -1665,21 +1968,67 @@ class DoubaoBridge:
                     asyncio.create_task(self.stop_doubao_session("server_error", expected_seq=my_seq))
                     return
 
-                if eid == EVT_TTS_RESPONSE:
-                    if self._pending_cmd_type:
+                if eid == EVT_USAGE:
+                    if diag:
+                        try:
+                            usage_payload = json.loads(f["payload"].decode("utf-8") or "{}")
+                        except Exception:
+                            usage_payload = {}
+                        diag.usage.add_official(usage_payload if isinstance(usage_payload, dict) else {})
+                    continue
+
+                if eid == 350:
+                    try:
+                        tts_info = json.loads(f["payload"])
+                        if self._nav_state == "speak" and tts_info.get("tts_type") == "chat_tts_text":
+                            if self._nav_task and not self._nav_task.done():
+                                self._nav_task.cancel()
+                            self._nav_task = None
+                            self._nav_state = "playing"
+                            self._nav_buffer = []
+                            self._drop_tts = False
+                            self._set_led("speak")
+                            if self._nav_reply_id and self._nav_text:
+                                await ws.send(build_json_frame(511, {"items": [{"item_id": self._nav_reply_id, "text": self._nav_text}]}, self.session_id))
+                        if tts_info.get("tts_type") == "network" and not searched and not self._nav_state:
+                            searched = True
+                            print("🌐 已触发联网搜索", flush=True)
+                            self._set_led("think")
+                    except Exception:
+                        pass
+                elif eid == EVT_TTS_RESPONSE:
+                    if diag and f["payload"]:
+                        diag.usage.tts_out_bytes += len(f["payload"])
+                    if self._nav_state in ("lookup", "speak"):
+                        self.last_activity = time.monotonic()
+                        if self._nav_state == "lookup" and f["payload"] and len(self._nav_buffer) < 300:
+                            self._nav_buffer.append(f["payload"])
+                        continue
+                    if self._pending_cmd_type or self._drop_tts:
                         continue
                     self.is_bot_speaking = True
                     self.last_activity = time.monotonic()
+                    self._set_led("speak")
                     if f["payload"]:
                         try:
                             self.audio_out_queue.put_nowait(f["payload"])
                         except asyncio.QueueFull:
                             pass
                 elif eid == EVT_TTS_ENDED:
+                    searched = False
+                    if self._nav_state in ("lookup", "speak"):
+                        self._nav_buffer_ended = True
+                        continue
+                    if self._nav_state == "playing":
+                        self._nav_state = ""
+                    self._drop_tts = False
                     self.is_bot_speaking = False
                     self.last_activity = time.monotonic()
+                    self._set_led("listen")
                 elif eid == EVT_ASR_INFO:
                     # 检测到用户开口说话 / 插话打断，清空待播放队列
+                    self._drop_tts = False
+                    self._reset_nav()
                     self.last_activity = time.monotonic()
                     self.is_bot_speaking = False
                     while not self.audio_out_queue.empty():
@@ -1687,6 +2036,7 @@ class DoubaoBridge:
                             self.audio_out_queue.get_nowait()
                         except Exception:
                             break
+                    self._set_led("listen")
                 elif eid == EVT_ASR_RESPONSE:
                     self.last_activity = time.monotonic()
                     try:
@@ -1725,8 +2075,20 @@ class DoubaoBridge:
                                 if self._pending_cmd_type:
                                     self._schedule_delayed_command(self._pending_cmd_type, txt)
                                     continue
+                                if NAV.enabled:
+                                    nav_intent = amap_nav.parse_nav_intent(txt, self._nav_last)
+                                    if nav_intent:
+                                        self._start_nav(ws, nav_intent, txt, my_seq)
+                                        continue
+                                    self._nav_last = None
                                 # 优先本地毫秒级识别音乐控制/点歌指令，立刻拦截并清空豆包可能正在生成的无关回复（如念歌词）
                                 music_intent = music_player.parse_music_intent(txt)
+                                if not music_intent and self._music_ctx:
+                                    followup = music_player.resolve_music_followup(txt, self._music_ctx)
+                                    if followup:
+                                        music_intent = music_player.parse_music_intent(followup)
+                                        if music_intent:
+                                            txt = followup
                                 if music_intent and music_intent.action == "control":
                                     self.is_bot_speaking = False
                                     while not self.audio_out_queue.empty():
@@ -1746,8 +2108,16 @@ class DoubaoBridge:
                                     self._schedule_delayed_command("free_music", txt)
                                     continue
                                 if self._is_native_device_command(txt):
+                                    self._drop_tts = True
+                                    self.is_bot_speaking = False
+                                    while not self.audio_out_queue.empty():
+                                        try:
+                                            self.audio_out_queue.get_nowait()
+                                        except Exception:
+                                            break
                                     self._schedule_delayed_command("native", txt)
                                     continue
+                                self._set_led("think")
                     except Exception:
                         pass
                 elif eid == EVT_CHAT_RESPONSE:
@@ -1755,6 +2125,9 @@ class DoubaoBridge:
                     try:
                         j = json.loads(f["payload"].decode("utf-8"))
                         content = j.get("content", "")
+                        if self._nav_state:
+                            self._nav_reply_id = j.get("reply_id") or self._nav_reply_id
+                            continue
                         if content:
                             chat_buf.append(content)
                     except Exception:
@@ -1764,6 +2137,7 @@ class DoubaoBridge:
                         reply = "".join(chat_buf)
                         print(f"🤖 豆包：{reply}", flush=True)
                         log_chat("assistant", reply)
+                        self._music_ctx = music_player.music_followup_context(self._last_asr_text, reply, self._music_ctx)
                         chat_buf.clear()
                 elif eid == EVT_SESSION_FINISHED:
                     asyncio.create_task(self.stop_doubao_session("session_finished", expected_seq=my_seq))
@@ -1792,6 +2166,9 @@ class DoubaoBridge:
         if action == "shell":
             resp = await self.call_xiaoai_rpc("run_shell", text, timeout=8.0)
             return {"ok": True, "data": (resp or {}).get("data")}
+        if action == "native":
+            await self.forward_to_xiaoai_native(text)
+            return {"ok": True, "forwarded": text}
         if action == "presearch":
             intent = music_player.parse_music_intent(text)
             if intent and intent.action == "play":
@@ -1891,41 +2268,43 @@ class DoubaoBridge:
 
                                 # 核心修复：在采集时刻实时执行防回声过滤（彻底杜绝建连期间入队的“在”字回声帧在消费时逃逸！）
                                 is_echo_window = self._is_speaker_playing()
+                                is_speech = False
                                 if is_echo_window:
                                     kw = self.kws.feed(pcm)
-                                    if kw:
+                                    # 播报回声里「停下来」会被听成「停一下」，单字「豆包」也容易自触发；打断只用明确唤醒词
+                                    if kw and kw in ("豆包豆包", "你好豆包"):
                                         asyncio.create_task(self.interrupt_speaking(kw))
-                                    # 若小何“在”即将结束且用户已重叠讲话，提前放行不吞字
-                                    in_hello_tail = (
-                                        (not self.is_bot_speaking)
-                                        and (time.monotonic() >= self._hello_played_ts + 0.28)
-                                        and rms > max(speech_thr * 2.5, 160.0)
-                                    )
-                                    if not in_hello_tail:
-                                        out_pcm = b"\x00" * len(pcm)
-                                        if diag:
-                                            diag.echo_filtered_frames += 1
-                                    else:
-                                        out_pcm = pcm
-                                        if diag:
-                                            diag.mic_speech_frames += 1
-                                            if diag.t_first_speech == 0.0:
-                                                diag.t_first_speech = time.monotonic()
+                                    out_pcm = b"\x00" * len(pcm)
+                                    if diag:
+                                        diag.echo_filtered_frames += 1
                                 else:
                                     out_pcm = pcm
+                                    is_speech = rms >= speech_thr and peak >= 100
                                     if diag:
-                                        if rms >= speech_thr and peak >= 100:
+                                        if is_speech:
                                             diag.mic_speech_frames += 1
                                             if diag.t_first_speech == 0.0:
                                                 diag.t_first_speech = time.monotonic()
                                         else:
                                             diag.mic_silent_frames += 1
 
+                                now_m = time.monotonic()
+                                if is_speech:
+                                    self._speech_hangover_until = now_m + SPEECH_HANGOVER_SEC
+                                    should_upload = True
+                                elif is_echo_window:
+                                    should_upload = False
+                                else:
+                                    should_upload = now_m < self._speech_hangover_until
+
                                 if diag:
                                     diag.filtered_stat.record(out_pcm)
 
-                                # 豆包建连期间存入 9.0s 内存环形缓冲（带 cur_seq 隔离），绝不挤掉用户刚说完的指令！
-                                if self._connecting_session:
+                                if not should_upload:
+                                    if diag:
+                                        diag.skip_upload_frames += 1
+                                elif self._connecting_session:
+                                    # 豆包建连期间存入 9.0s 内存环形缓冲（带 cur_seq 隔离），绝不挤掉用户刚说完的指令！
                                     if len(self._pre_connect_ring) == self._pre_connect_ring.maxlen and diag:
                                         diag.ring_dropped_frames += 1
                                     self._pre_connect_ring.append((cur_seq, out_pcm))
@@ -1936,7 +2315,7 @@ class DoubaoBridge:
                                         pass
                             else:
                                 kw = self.kws.feed(pcm)
-                                if kw:
+                                if kw and kw != "停一下":
                                     asyncio.create_task(self.start_doubao_session(kw))
                     except Exception:
                         pass
@@ -2015,6 +2394,8 @@ async def main():
     print("🚀 正在加载本地离线唤醒模型 (sherpa-onnx)...", flush=True)
     kws = LocalKWS(models_dir)
     bridge = DoubaoBridge(kws)
+    await bridge._ensure_voice("zai")
+    voice_task = asyncio.create_task(bridge.prepare_voice_bank())
     loop = asyncio.get_running_loop()
 
     def _sync_local_cmd(action: str, text: str) -> dict:

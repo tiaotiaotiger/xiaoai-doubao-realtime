@@ -7,8 +7,9 @@ import json
 import os
 import re
 
-LOG_DIR = r"D:\open-xiaoai\chat_logs"
-SERVICE_LOG = r"D:\open-xiaoai\doubao_service.log"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(BASE_DIR, "chat_logs")
+SERVICE_LOG = os.path.join(BASE_DIR, "doubao_service.log")
 OUT_HTML = os.path.join(LOG_DIR, "index.html")
 
 
@@ -199,7 +200,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </header>
 <main id="chatContainer"></main>
-<footer>日志目录：D:\open-xiaoai\chat_logs ｜ 每次双击桌面「小爱聊天记录」自动加载最新对话</footer>
+<footer>日志目录：chat_logs ｜ 刷新页面即可查看最新对话</footer>
 
 <script>
 const LOGS = __LOGS_JSON__;
