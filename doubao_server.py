@@ -547,6 +547,7 @@ class DoubaoBridge:
         self._manual_stop_or_pause: bool = False
         self._last_xiaoai_play_state: str = ""
         self._hello_pcm = b""
+        self._native_tip_muted = False
         self._voice_bank: dict[str, bytes] = {}
         self._dyn_voice_cache: dict[str, bytes] = {}
         self._voice_cancel_seq: int = 0
@@ -655,6 +656,24 @@ class DoubaoBridge:
             self._active_trace.state = "PLAYBACK_CANCELLED"
         music_player.PLAY_STATE.next_seq()
         music_player.close_unused_prebuffers()
+
+    async def _mute_native_wakeup_tip(self):
+        """静音原厂 wakeup/tip 提示音，避免和小何「在」叠声。可逆：ln -sfn /usr/share/sound-vendor/XiaoMi /data/sound"""
+        if self._native_tip_muted:
+            return
+        cmd = (
+            "mkdir -p /data/sound_custom; rm -f /data/sound_custom/*; "
+            "for f in /usr/share/sound-vendor/XiaoMi/*; do "
+            "[ -e \"$f\" ] || continue; b=$(basename \"$f\"); "
+            "case \"$b\" in wakeup_*|tip_*) ;; *) ln -s \"$f\" \"/data/sound_custom/$b\" ;; esac; "
+            "done; rm -f /data/sound; ln -s /data/sound_custom /data/sound"
+        )
+        try:
+            await self.call_xiaoai_rpc("run_shell", cmd, timeout=8.0)
+            self._native_tip_muted = True
+            print("🔇 已静音原厂小爱唤醒提示音，唤醒只回小何「在」", flush=True)
+        except Exception as e:
+            print(f"⚠️ 静音原厂提示音失败: {type(e).__name__}", flush=True)
 
     async def abort_xiaoai(self):
         try:
@@ -2220,6 +2239,7 @@ class DoubaoBridge:
                     "start_play",
                     {"pcm": "noop", "channels": 1, "bits_per_sample": 16, "sample_rate": 24000, "period_size": 360, "buffer_size": 1440},
                 )
+                await self._mute_native_wakeup_tip()
                 # 通道就绪后用台湾腔小何声音播报连接成功，彻底告别小米原厂 tts_play.sh
                 asyncio.create_task(self.speak_xiaohe("connected"))
                 print("🎙️ 音箱麦克风(16kHz)与扬声器(24kHz)已接管就绪！全链路统一小何音色", flush=True)
@@ -2385,6 +2405,7 @@ class DoubaoBridge:
             await self.stop_doubao_session("xiaoai_disconnected")
             if self.xiaoai_ws is ws:
                 self.xiaoai_ws = None
+            self._native_tip_muted = False
             print("❌ 小爱音箱已断开连接", flush=True)
 
 
