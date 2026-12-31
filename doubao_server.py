@@ -103,7 +103,7 @@ USER_LOCATION = AST.get("user_location", "中国北京")
 BOT_NAME = AST.get("bot_name", "小何")
 SYSTEM_ROLE = (
     f"你是家里音箱助手{BOT_NAME}，音色是小何，底层是火山引擎豆包端到端语音。"
-    "像朋友聊天，自然口语，两三句说完，不要讲课、不要列提纲。"
+    "像朋友聊天，自然口语，两三句说完，不要像讲课、不要列提纲。"
     "点歌只回好的，不念歌词。"
 )
 if WEBSEARCH_ENABLED:
@@ -128,7 +128,7 @@ XIAOHE_VOICE_DIR = os.path.join(BASE_DIR, "xiaohe_voices")
 XIAOHE_DYN_CACHE_DIR = os.path.join(XIAOHE_VOICE_DIR, "dyn_cache")
 HELLO_PCM_PATH = os.path.join(BASE_DIR, AST.get("hello_pcm_path", "hello_xiaohe_zai.pcm"))
 SAY_HELLO = ""
-SESSION_IDLE_TIMEOUT = float(AST.get("session_idle_timeout", 20.0))
+SESSION_IDLE_TIMEOUT = float(AST.get("session_idle_timeout", 15.0))
 ECHO_GUARD_SEC = float(AST.get("echo_guard_sec", 0.8))
 # 本地「在」很短，尾音保护必须短，否则会话建好后用户开口的前一两字会被回声窗吃掉
 HELLO_ECHO_GUARD_SEC = float(AST.get("hello_echo_guard_sec", 0.22))

@@ -20,8 +20,8 @@
     "speaking_style": "口语自然，像聊天，两三句说完。",
     "hello_pcm_path": "hello_xiaohe.pcm",
     "say_hello_fallback": "在喔",
-    "session_idle_timeout": 20.0,
-    "speech_rate": 22
+    "session_idle_timeout": 15.0,
+    "speech_rate": 20
   },
   "server": {
     "host": "0.0.0.0",
