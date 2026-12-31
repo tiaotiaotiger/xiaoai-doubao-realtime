@@ -109,9 +109,10 @@ SYSTEM_ROLE = (
 if WEBSEARCH_ENABLED:
     SYSTEM_ROLE += (
         f"家在{USER_LOCATION}。"
-        "严禁搜索闲聊、常识、百科、模型、音色、价格、token。"
-        "仅当用户明确问天气、新闻、路况、股价时才搜索，只根据结果说一句。"
-        "没说城市就查南京浦口。"
+        "严禁搜索闲聊、常识、百科、模型、音色、token费用。"
+        "用户明确问新闻、路况、股价、金价、黄金、汇率时必须联网搜索，根据结果简短说出现价。"
+        "天气走本地查询，不要用搜索。"
+        "没说城市就按南京浦口。"
     )
 else:
     SYSTEM_ROLE += f"家在{USER_LOCATION}。没有实时搜索。天气问路由系统处理，闲聊直接答。"
@@ -128,7 +129,7 @@ XIAOHE_VOICE_DIR = os.path.join(BASE_DIR, "xiaohe_voices")
 XIAOHE_DYN_CACHE_DIR = os.path.join(XIAOHE_VOICE_DIR, "dyn_cache")
 HELLO_PCM_PATH = os.path.join(BASE_DIR, AST.get("hello_pcm_path", "hello_xiaohe_zai.pcm"))
 SAY_HELLO = ""
-SESSION_IDLE_TIMEOUT = float(AST.get("session_idle_timeout", 15.0))
+SESSION_IDLE_TIMEOUT = float(AST.get("session_idle_timeout", 10.0))
 ECHO_GUARD_SEC = float(AST.get("echo_guard_sec", 0.8))
 # 本地「在」很短，尾音保护必须短，否则会话建好后用户开口的前一两字会被回声窗吃掉
 HELLO_ECHO_GUARD_SEC = float(AST.get("hello_echo_guard_sec", 0.22))
