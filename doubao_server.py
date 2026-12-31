@@ -103,16 +103,15 @@ USER_LOCATION = AST.get("user_location", "中国北京")
 BOT_NAME = AST.get("bot_name", "小何")
 SYSTEM_ROLE = (
     f"你是家里音箱助手{BOT_NAME}，音色是小何，底层是火山引擎豆包端到端语音。"
-    "只说一两句，每轮最多三十字，不铺垫、不举例。"
+    "像朋友聊天，自然口语，两三句说完，不要讲课、不要列提纲。"
     "点歌只回好的，不念歌词。"
-    "被问模型或音色时直接说：豆包端到端，小何音色。不要说自己是DeepSeek、通义千问或云雀。"
 )
 if WEBSEARCH_ENABLED:
     SYSTEM_ROLE += (
         f"家在{USER_LOCATION}。"
         "严禁搜索闲聊、常识、百科、模型、音色、价格、token。"
         "仅当用户明确问天气、新闻、路况、股价时才搜索，只根据结果说一句。"
-        "没说城市就查南京浦口，不要查北京。"
+        "没说城市就查南京浦口。"
     )
 else:
     SYSTEM_ROLE += f"家在{USER_LOCATION}。没有实时搜索。天气问路由系统处理，闲聊直接答。"
@@ -122,8 +121,9 @@ if HOME_ADDRESS:
     SYSTEM_ROLE += (
         f"家在{HOME_ADDRESS}，问路默认从家走，最近地铁天润城站（3号线）。不要反问出发地。"
     )
-SPEAKING_STYLE = AST.get("speaking_style", "语气自然、友好、简洁明快。")
+SPEAKING_STYLE = AST.get("speaking_style", "口语自然，像聊天，两三句说完。")
 SPEAKER = VOLC.get("speaker", "zh_female_xiaohe_jupiter_bigtts")
+SPEECH_RATE = max(-50, min(100, int(AST.get("speech_rate", 30))))
 XIAOHE_VOICE_DIR = os.path.join(BASE_DIR, "xiaohe_voices")
 XIAOHE_DYN_CACHE_DIR = os.path.join(XIAOHE_VOICE_DIR, "dyn_cache")
 HELLO_PCM_PATH = os.path.join(BASE_DIR, AST.get("hello_pcm_path", "hello_xiaohe_zai.pcm"))
@@ -983,6 +983,7 @@ class DoubaoBridge:
                         "channel": 1,
                         "format": "pcm_s16le",
                         "sample_rate": 24000,
+                        "speech_rate": SPEECH_RATE,
                     },
                 },
             }
@@ -1246,7 +1247,12 @@ class DoubaoBridge:
                     },
                     "tts": {
                         "speaker": SPEAKER,
-                        "audio_config": {"channel": 1, "format": "pcm_s16le", "sample_rate": 24000},
+                        "audio_config": {
+                            "channel": 1,
+                            "format": "pcm_s16le",
+                            "sample_rate": 24000,
+                            "speech_rate": SPEECH_RATE,
+                        },
                     },
                 }
                 await ws.send(build_json_frame(EVT_START_SESSION, payload, sid))

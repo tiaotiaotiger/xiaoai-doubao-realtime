@@ -17,10 +17,11 @@
   "assistant": {
     "bot_name": "豆包",
     "user_location": "中国安徽省六安市舒城县",
-    "speaking_style": "语气自然、友好、简洁明快。",
+    "speaking_style": "口语自然，像聊天，两三句说完。",
     "hello_pcm_path": "hello_xiaohe.pcm",
     "say_hello_fallback": "在喔",
-    "session_idle_timeout": 20.0
+    "session_idle_timeout": 20.0,
+    "speech_rate": 22
   },
   "server": {
     "host": "0.0.0.0",
