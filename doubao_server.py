@@ -128,7 +128,7 @@ XIAOHE_VOICE_DIR = os.path.join(BASE_DIR, "xiaohe_voices")
 XIAOHE_DYN_CACHE_DIR = os.path.join(XIAOHE_VOICE_DIR, "dyn_cache")
 HELLO_PCM_PATH = os.path.join(BASE_DIR, AST.get("hello_pcm_path", "hello_xiaohe_zai.pcm"))
 SAY_HELLO = ""
-SESSION_IDLE_TIMEOUT = float(AST.get("session_idle_timeout", 25.0))
+SESSION_IDLE_TIMEOUT = float(AST.get("session_idle_timeout", 20.0))
 ECHO_GUARD_SEC = float(AST.get("echo_guard_sec", 0.8))
 # 本地「在」很短，尾音保护必须短，否则会话建好后用户开口的前一两字会被回声窗吃掉
 HELLO_ECHO_GUARD_SEC = float(AST.get("hello_echo_guard_sec", 0.22))
@@ -837,6 +837,17 @@ class DoubaoBridge:
             or (time.monotonic() < self.playback_end_time + self._echo_guard_sec)
         )
 
+    def _idle_elapsed(self) -> float:
+        """空闲从喇叭真正说完开始算，不能从 TTS 生成结束算，否则长回答会把超时窗口吃掉。"""
+        now = time.monotonic()
+        anchor = self.last_activity
+        if self.playback_end_time > 0:
+            anchor = max(anchor, self.playback_end_time)
+        local_end = float(getattr(self, "_local_voice_end_time", 0.0) or 0.0)
+        if local_end > 0:
+            anchor = max(anchor, local_end)
+        return now - anchor
+
     def _enqueue_upload_pcm(self, cur_seq: int, pcm: bytes, diag: WakeupDiag | None):
         if self._connecting_session:
             if len(self._pre_connect_ring) == self._pre_connect_ring.maxlen and diag:
@@ -1143,7 +1154,12 @@ class DoubaoBridge:
                         )
                     except Exception:
                         pass
-                if not self._is_speaker_playing() and (time.monotonic() - self.last_activity) > SESSION_IDLE_TIMEOUT:
+                idle_sec = self._idle_elapsed()
+                if not self._is_speaker_playing() and idle_sec > SESSION_IDLE_TIMEOUT:
+                    print(
+                        f"⏱️ 会话空闲 {idle_sec:.1f}s > {SESSION_IDLE_TIMEOUT:.0f}s（从播报结束起算），结束对话",
+                        flush=True,
+                    )
                     asyncio.create_task(self.stop_doubao_session("idle_timeout", expected_seq=my_seq))
                     return
         except asyncio.CancelledError:
