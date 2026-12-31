@@ -9,6 +9,8 @@ cookie_raw.txt
 *.log
 *.pcm
 chat_logs/
+usage_ledger.jsonl
+usage_totals.json
 music/
 yt-dlp.exe
 __pycache__/

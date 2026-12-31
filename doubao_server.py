@@ -31,6 +31,8 @@ import music_player
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 CHAT_LOG_DIR = os.path.join(BASE_DIR, "chat_logs")
+USAGE_LEDGER_PATH = os.path.join(BASE_DIR, "usage_ledger.jsonl")
+USAGE_TOTALS_PATH = os.path.join(BASE_DIR, "usage_totals.json")
 
 
 def log_chat(role: str, text: str):
@@ -100,31 +102,25 @@ WEBSEARCH_ENABLED = bool(WEBSEARCH.get("enabled", False) and WEBSEARCH_API_KEY a
 USER_LOCATION = AST.get("user_location", "中国北京")
 BOT_NAME = AST.get("bot_name", "小何")
 SYSTEM_ROLE = (
-    f"你是{BOT_NAME}，是家里小爱音箱上的智能语音助手。"
-    f"必须极简口语：默认只回答一两句，每轮最多大约四十字，不铺垫、不解释、不举例、不展开百科或历史。"
-    f"只有用户明确说「详细讲」「展开说说」时才可以多说几句。"
-    f"当用户要听歌、点歌或提到歌名时，绝不要主动念歌词、介绍歌曲、介绍歌手或发表感想，只简短回复“好的”。"
+    f"你是家里音箱助手{BOT_NAME}，音色是小何，底层是火山引擎豆包端到端语音。"
+    "只说一两句，每轮最多三十字，不铺垫、不举例。"
+    "点歌只回好的，不念歌词。"
+    "被问模型或音色时直接说：豆包端到端，小何音色。不要说自己是DeepSeek、通义千问或云雀。"
 )
 if WEBSEARCH_ENABLED:
     SYSTEM_ROLE += (
-        f"用户当前位于{USER_LOCATION}。"
-        f"联网搜索仅用于天气、气温、穿搭、路况、出行路线、新闻时事、股价，或用户明确要求查最新信息的问题；"
-        f"闲聊、常识、历史、百科、人物介绍不要搜索，直接用一两句话回答。"
-        f"搜到结果后只提炼一句结论来说，不要把搜索内容逐条念出来。"
-        f"未指定城市时，默认查询并回答{USER_LOCATION}的情况，不要默认查询北京。"
+        f"家在{USER_LOCATION}。"
+        "严禁搜索闲聊、常识、百科、模型、音色、价格、token。"
+        "仅当用户明确问天气、新闻、路况、股价时才搜索，只根据结果说一句。"
+        "没说城市就查南京浦口，不要查北京。"
     )
 else:
-    SYSTEM_ROLE += f"用户当前位于{USER_LOCATION}。你目前无法联网查询实时信息，遇到天气、新闻、股价等实时问题时，请如实说明暂时查不到，不要编造数据。"
+    SYSTEM_ROLE += f"家在{USER_LOCATION}。没有实时搜索。天气问路由系统处理，闲聊直接答。"
 NAV = amap_nav.AmapNav(CFG.get("amap", {}))
 HOME_ADDRESS = AST.get("home_address", "")
 if HOME_ADDRESS:
     SYSTEM_ROLE += (
-        f"用户的家在{HOME_ADDRESS}。当用户询问怎么去某个地方、路线、导航或出行方式且没有说明出发地时，"
-        f"默认从{HOME_ADDRESS}出发，直接联网查询并给出具体路线，包括乘坐的地铁或公交线路、换乘站和大致耗时，不要反问出发地。"
-        f"如果用户明确说了其他出发地，就按用户说的出发地规划。"
-        f"询问附近的餐厅、医院、商场等地点时，也默认以{HOME_ADDRESS}为中心。"
-        f"{AST.get('home_transit', '')}"
-        f"规划路线时必须依据搜索结果，逐段核对线路和换乘站，不要凭印象编造线路，也不要报具体经过几站。"
+        f"家在{HOME_ADDRESS}，问路默认从家走，最近地铁天润城站（3号线）。不要反问出发地。"
     )
 SPEAKING_STYLE = AST.get("speaking_style", "语气自然、友好、简洁明快。")
 SPEAKER = VOLC.get("speaker", "zh_female_xiaohe_jupiter_bigtts")
@@ -134,8 +130,11 @@ HELLO_PCM_PATH = os.path.join(BASE_DIR, AST.get("hello_pcm_path", "hello_xiaohe_
 SAY_HELLO = ""
 SESSION_IDLE_TIMEOUT = float(AST.get("session_idle_timeout", 25.0))
 ECHO_GUARD_SEC = float(AST.get("echo_guard_sec", 0.8))
-# 句尾继续上传静音，略长于 ASR end_smooth_window_ms=2000，便于豆包断句；之后的空闲静音不再消耗 token
-SPEECH_HANGOVER_SEC = float(AST.get("speech_hangover_sec", 2.2))
+# 本地「在」很短，尾音保护必须短，否则会话建好后用户开口的前一两字会被回声窗吃掉
+HELLO_ECHO_GUARD_SEC = float(AST.get("hello_echo_guard_sec", 0.22))
+SPEECH_PREROLL_FRAMES = 5  # ~450ms @90ms/帧，补上 VAD 起振前的字头
+# 句尾继续上传静音，略长于 ASR end_smooth_window_ms，便于豆包断句；之后的空闲静音不再消耗 token
+SPEECH_HANGOVER_SEC = float(AST.get("speech_hangover_sec", 0.9))
 MODELS_DIR = os.path.normpath(os.path.join(BASE_DIR, SRV.get("models_dir", "./models")))
 
 VOICE_BANK_TEXTS = {
@@ -373,8 +372,6 @@ TTS_BYTES_PER_SEC = 24000 * 2  # 24kHz s16le
 def _fmt_cny(yuan: float) -> str:
     if yuan <= 0:
         return "¥0"
-    if yuan < 0.01:
-        return f"{yuan * 100:.2f}分"
     return f"¥{yuan:.4f}"
 
 
@@ -415,6 +412,70 @@ class SessionUsage:
             f"小何出声={out_sec:.1f}s≈{out_tok}token "
             f"音频合计≈{in_tok + out_tok} token 约{_fmt_cny(cost)}"
         )
+
+    def to_record(self, uploaded_frames: int = 0) -> dict:
+        if self.saw_official:
+            tokens = {k: int(self.official.get(k) or 0) for k in USAGE_TOKEN_KEYS}
+            source = "official"
+        else:
+            in_tok = int(round(uploaded_frames * MIC_FRAME_SEC * 6.25))
+            out_tok = int(round((self.tts_out_bytes / TTS_BYTES_PER_SEC) * 25.0)) if TTS_BYTES_PER_SEC else 0
+            tokens = {k: 0 for k in USAGE_TOKEN_KEYS}
+            tokens["input_audio_tokens"] = in_tok
+            tokens["output_audio_tokens"] = out_tok
+            source = "estimate"
+        cost = sum(tokens[k] * TOKEN_PRICE_PER_MILLION[k] / 1_000_000 for k in USAGE_TOKEN_KEYS)
+        return {
+            "source": source,
+            "turns": self.turns,
+            "tokens": tokens,
+            "total_tokens": sum(tokens.values()),
+            "cost_yuan": round(cost, 6),
+        }
+
+
+def persist_session_usage(usage: SessionUsage, uploaded_frames: int, reason: str, session_seq: int):
+    rec = usage.to_record(uploaded_frames)
+    rec.update({
+        "ts": datetime.datetime.now().isoformat(timespec="seconds"),
+        "session_seq": session_seq,
+        "reason": reason,
+    })
+    try:
+        with open(USAGE_LEDGER_PATH, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+    try:
+        totals = {
+            "updated_at": rec["ts"],
+            "sessions": 0,
+            "official_sessions": 0,
+            "estimate_sessions": 0,
+            "tokens": {k: 0 for k in USAGE_TOKEN_KEYS},
+            "cost_yuan": 0.0,
+        }
+        if os.path.exists(USAGE_TOTALS_PATH):
+            with open(USAGE_TOTALS_PATH, "r", encoding="utf-8") as fp:
+                loaded = json.load(fp) or {}
+            if isinstance(loaded, dict):
+                totals.update(loaded)
+                tok = totals.setdefault("tokens", {})
+                for k in USAGE_TOKEN_KEYS:
+                    tok[k] = int(tok.get(k) or 0)
+        totals["sessions"] = int(totals.get("sessions") or 0) + 1
+        key = "official_sessions" if rec["source"] == "official" else "estimate_sessions"
+        totals[key] = int(totals.get(key) or 0) + 1
+        for k in USAGE_TOKEN_KEYS:
+            totals["tokens"][k] = int(totals["tokens"].get(k) or 0) + int(rec["tokens"].get(k) or 0)
+        totals["cost_yuan"] = round(float(totals.get("cost_yuan") or 0) + float(rec["cost_yuan"] or 0), 6)
+        totals["updated_at"] = rec["ts"]
+        tmp = USAGE_TOTALS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fp:
+            json.dump(totals, fp, ensure_ascii=False, indent=2)
+        os.replace(tmp, USAGE_TOTALS_PATH)
+    except Exception:
+        pass
 
 
 @dataclasses.dataclass
@@ -513,12 +574,14 @@ class DoubaoBridge:
         self._last_xiaoai_wakeup = 0.0
         self._native_ignore_until = 0.0  # 转交酷狗/米家后短时忽略底层回传的假唤醒事件
         self.playback_end_time = 0.0  # 精确追踪音箱喇叭实际播完的时间戳（防回声）
+        self._echo_guard_sec = ECHO_GUARD_SEC
         self.last_activity = 0.0
         self._speech_hangover_until = 0.0
         self.audio_in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=240)
         self.audio_out_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=400)
         # 扩容至 100 帧 (~9.0秒，仅 ~280KB 内存，不落盘)，彻底防止豆包建连 3~5 秒期间把用户刚说完的指令挤出丢弃！
         self._pre_connect_ring: deque[tuple[int, bytes]] = deque(maxlen=100)
+        self._speech_preroll: deque[bytes] = deque(maxlen=SPEECH_PREROLL_FRAMES)
         self._recent_mic_probe: deque[dict] = deque(maxlen=20)
         self._noise_floor_rms: float = 20.0
         self._wakeup_diag: WakeupDiag | None = None
@@ -542,9 +605,12 @@ class DoubaoBridge:
         self._last_wait_ms: float = 0.0
         self._active_trace: music_player.PerfTrace | None = None
         self._watchdog_task: asyncio.Task | None = None
+        self._chapter_watch_task: asyncio.Task | None = None
         self._sleep_timer_task: asyncio.Task | None = None
         self._sleep_timer_end: float = 0.0
         self._manual_stop_or_pause: bool = False
+        self._last_music_push_ts: float = 0.0
+        self._playlist_continue_task: asyncio.Task | None = None
         self._last_xiaoai_play_state: str = ""
         self._hello_pcm = b""
         self._native_tip_muted = False
@@ -636,6 +702,27 @@ class DoubaoBridge:
         self._led_gen += 1
         await self._apply_led("off", self._led_gen)
 
+    async def _reset_speaker_idle(self, reason: str = ""):
+        """停掉残留 mediaplayer/miplayer 并熄灯。进程重启或断线重连后硬件灯/播放器不会自己清。"""
+        self._led_state = "off"
+        self._led_gen += 1
+        cmd = (
+            "killall -9 miplayer 2>/dev/null; "
+            "ubus -t 1 call mediaplayer player_play_operation '{\"action\":\"stop\"}' >/dev/null 2>&1; "
+            "mphelper pause >/dev/null 2>&1; "
+            "ubus -t 1 call led shut '{\"L\":1}' >/dev/null 2>&1; "
+            "ubus -t 1 call led shut '{\"L\":2}' >/dev/null 2>&1; "
+            "ubus -t 1 call led shut '{\"L\":3}' >/dev/null 2>&1; "
+            "ubus -t 1 call led shut_all >/dev/null 2>&1; "
+            "/bin/show_led c >/dev/null 2>&1"
+        )
+        try:
+            await self.call_xiaoai_rpc("run_shell", cmd, timeout=3.0)
+            if reason:
+                print(f"💡 已停止残留播放并熄灯 ({reason})", flush=True)
+        except Exception:
+            pass
+
     def _cancel_local_voice(self):
         """立即打断当前正在播报的小何本地提示语音"""
         self._voice_cancel_seq += 1
@@ -650,6 +737,8 @@ class DoubaoBridge:
             self._presearch_task.cancel()
         if self._watchdog_task and not self._watchdog_task.done():
             self._watchdog_task.cancel()
+        if self._chapter_watch_task and not self._chapter_watch_task.done():
+            self._chapter_watch_task.cancel()
         if self._music_task and not self._music_task.done() and self._music_task is not asyncio.current_task():
             self._music_task.cancel()
         if self._active_trace and self._active_trace.state not in ("PLAYBACK_PROGRESSING", "PLAYBACK_FAILED"):
@@ -745,8 +834,19 @@ class DoubaoBridge:
             self.is_bot_speaking
             or self._playing_chunk
             or not self.audio_out_queue.empty()
-            or (time.monotonic() < self.playback_end_time + ECHO_GUARD_SEC)
+            or (time.monotonic() < self.playback_end_time + self._echo_guard_sec)
         )
+
+    def _enqueue_upload_pcm(self, cur_seq: int, pcm: bytes, diag: WakeupDiag | None):
+        if self._connecting_session:
+            if len(self._pre_connect_ring) == self._pre_connect_ring.maxlen and diag:
+                diag.ring_dropped_frames += 1
+            self._pre_connect_ring.append((cur_seq, pcm))
+            return
+        try:
+            self.audio_in_queue.put_nowait(pcm)
+        except asyncio.QueueFull:
+            pass
 
     async def interrupt_speaking(self, trigger_kw: str):
         print(f"✋ 检测到打断词 [{trigger_kw}]，瞬间停止豆包播报！", flush=True)
@@ -800,6 +900,7 @@ class DoubaoBridge:
         self._last_presearch_ts = 0.0
         self._last_wakeup_ts = now
         self._pre_connect_ring.clear()
+        self._speech_preroll.clear()
         diag = WakeupDiag(session_seq=my_seq, keyword=keyword, t_wakeup=now)
         self._wakeup_diag = diag
 
@@ -819,8 +920,9 @@ class DoubaoBridge:
             diag.t_hello_start = time.monotonic()
             diag.t_hello_end = diag.t_hello_start + hello_dur
             self._hello_played_ts = diag.t_hello_start
-            # 提前锁定 playback_end_time，确保采集端从 t=0ms 就开始过滤小何“在”回声，绝不逃逸！
-            self.playback_end_time = diag.t_hello_end
+            # 从当前时刻起算「在」的时长，避免预置 hello_end 后再被 play_pcm 累加一次（否则回声窗拖到 ~1.5s）
+            self._echo_guard_sec = HELLO_ECHO_GUARD_SEC
+            self.playback_end_time = diag.t_hello_start
             asyncio.create_task(self.play_pcm_to_xiaoai(self._hello_pcm))
         headers = build_auth_headers()
         try:
@@ -850,7 +952,7 @@ class DoubaoBridge:
             start_payload = {
                 "asr": {
                     "extra": {
-                        "end_smooth_window_ms": 2000,
+                        "end_smooth_window_ms": 800,
                     }
                 },
                 "dialog": {
@@ -874,12 +976,18 @@ class DoubaoBridge:
                 },
             }
             if WEBSEARCH_ENABLED:
-                if AST.get("location"):
-                    start_payload["dialog"]["location"] = AST["location"]
+                loc = AST.get("location") or {}
+                if loc:
+                    start_payload["dialog"]["location"] = {
+                        "city": loc.get("city") or "",
+                        "district": loc.get("district") or "",
+                        "country": loc.get("country") or "中国",
+                        "country_code": loc.get("country_code") or "CN",
+                    }
                 start_payload["dialog"]["extra"].update({
                     "volc_websearch_type": WEBSEARCH_TYPE,
                     "volc_websearch_api_key": WEBSEARCH_API_KEY,
-                    "volc_websearch_result_count": int(WEBSEARCH.get("result_count", 5)),
+                    "volc_websearch_result_count": int(WEBSEARCH.get("result_count", 1)),
                 })
             await ws.send(build_json_frame(EVT_START_SESSION, start_payload, sid))
             raw = await asyncio.wait_for(ws.recv(), timeout=8.0)
@@ -946,6 +1054,12 @@ class DoubaoBridge:
         if self._wakeup_diag and self._wakeup_diag.session_seq == cur_seq:
             print(self._wakeup_diag.format_summary(reason), flush=True)
             print(self._wakeup_diag.usage.format_report(self._wakeup_diag.uploaded_frames), flush=True)
+            persist_session_usage(
+                self._wakeup_diag.usage,
+                self._wakeup_diag.uploaded_frames,
+                reason,
+                cur_seq,
+            )
 
         self.kws.reset()
         await self._led_off_now()
@@ -1251,6 +1365,44 @@ class DoubaoBridge:
         except Exception:
             return False
 
+    def _start_chapter_watch(self, seq: int):
+        if self._chapter_watch_task and not self._chapter_watch_task.done():
+            self._chapter_watch_task.cancel()
+        self._chapter_watch_task = asyncio.create_task(self._watch_chapter_progress(seq))
+
+    async def _watch_chapter_progress(self, seq: int):
+        """合集按时间轴顺序播放时，跨过下一首的时间点就在控制台打印当前歌名。"""
+        st = music_player.PLAY_STATE
+        last_idx = st.chapter_idx
+        try:
+            while st.is_latest(seq):
+                await asyncio.sleep(1.0)
+                if not st.is_latest(seq):
+                    return
+                if not st.is_playing or st.is_paused:
+                    continue
+                if len(st.chapters) < 3:
+                    continue
+                pos = st.estimated_position()
+                idx = st.chapter_index_at(pos)
+                if idx != last_idx:
+                    st.chapter_idx = idx
+                    last_idx = idx
+                    print(f"🎶 当前播放 {st.format_now_playing(pos_sec=pos)}", flush=True)
+                dur = int(st.current_result.duration_sec or 0) if st.current_result else 0
+                if (
+                    dur
+                    and pos >= max(dur - 1, 1)
+                    and idx >= len(st.chapters) - 1
+                    and not self._manual_stop_or_pause
+                    and not (self._playlist_continue_task and not self._playlist_continue_task.done())
+                ):
+                    print(f"🔁 歌单时间轴已播完 ({pos}s/{dur}s)", flush=True)
+                    self._playlist_continue_task = asyncio.create_task(self._continue_after_playlist_end())
+                    return
+        except asyncio.CancelledError:
+            return
+
     async def _stop_speaker_music(self):
         """统一彻底停止当前音箱音乐，防止切歌或点新歌时出现双音频重叠"""
         cmd = "killall -9 miplayer 2>/dev/null; ubus call mediaplayer player_play_operation '{\"action\":\"stop\"}' >/dev/null 2>&1"
@@ -1258,7 +1410,6 @@ class DoubaoBridge:
 
     async def _push_url_to_speaker(self, url: str, seek_sec: int = 0) -> bool:
         """先停旧音频再推送新直链到原生 mediaplayer（失败回退 miplayer），杜绝多音频同时播放"""
-        self._manual_stop_or_pause = False
         play_payload = json.dumps({"url": url, "type": 1}, ensure_ascii=False).replace("'", "'\\''")
         cmd = (
             "killall -9 miplayer 2>/dev/null; "
@@ -1267,6 +1418,8 @@ class DoubaoBridge:
         )
         try:
             await self.call_xiaoai_rpc("run_shell", cmd, timeout=5.0)
+            self._last_music_push_ts = time.monotonic()
+            self._manual_stop_or_pause = False
             if seek_sec > 5:
                 async def _delayed_seek():
                     await asyncio.sleep(1.5)
@@ -1330,9 +1483,33 @@ class DoubaoBridge:
         music_player.register_trace(trace)
         self._active_trace = trace
 
-        if not intent.query:
-            await self.forward_to_xiaoai_native(intent.raw_text)
-            return {"ok": True, "source": "原生酷狗", "mode": intent.mode, "title": "随机播放"}
+        if intent.mode == "library_radio" or not intent.query:
+            avoid = ""
+            if st_now := music_player.PLAY_STATE:
+                if st_now.current_result and st_now.current_result.bvid:
+                    avoid = st_now.current_result.bvid
+            picked = music_player.SPACE_LIB.pick_random_lib_track(avoid_bvid=avoid)
+            if picked:
+                rec, ch, chs, artist = picked
+                jump = int(ch.get("time_sec") or 0)
+                intent = music_player.MusicIntent(
+                    action="play",
+                    mode="artist_collection",
+                    raw_text=intent.raw_text,
+                    query=f"{artist}的歌",
+                    artist=artist,
+                    song=(ch.get("title") or "").strip(),
+                    search_keyword=f"{artist} 经典歌曲合集",
+                )
+                if jump and seek_sec < 3:
+                    seek_sec = jump
+                print(
+                    f"📻 曲库随机 {artist}《{ch.get('title') or rec.get('title')}》 @{jump}s",
+                    flush=True,
+                )
+            elif not intent.query:
+                await self.forward_to_xiaoai_native(intent.raw_text)
+                return {"ok": True, "source": "原生酷狗", "mode": intent.mode, "title": "随机播放"}
 
         # 任务 A（点歌只允许小何简短回复“好的”）与 任务 B（后台检索音乐）同一毫秒同步启动！
         if announce_searching:
@@ -1344,6 +1521,7 @@ class DoubaoBridge:
             pick_random_top=pick_random_top,
             trace=trace,
             cancel_evt=cancel_evt,
+            start_sec=seek_sec,
         )
 
         # 防止新点歌/停止/打断到来后旧检索突然抢播
@@ -1388,9 +1566,26 @@ class DoubaoBridge:
             "part_index": 0,
         }]
         st.queue_idx = res.part_index
+        jump = max(int(seek_sec or 0), int(getattr(res, "start_sec", 0) or 0))
+        if jump >= 3 and res.token:
+            music_player.set_stream_start_sec(res.token, jump)
+        if intent.mode == "single" and len(res.chapters or []) >= 3:
+            intent.mode = "artist_collection"
+            trace.mode = "artist_collection"
+        if not (intent.artist or "").strip() and res.bvid:
+            rec = music_player.SPACE_LIB.get_video(res.bvid)
+            arts = (rec or {}).get("artists") or []
+            if arts:
+                intent.artist = arts[0]
         st.chapters = res.chapters or []
-        st.chapter_idx = 0
-        st.base_position_sec = seek_sec
+        if jump > 0 and st.chapters:
+            st.chapter_idx = max(
+                (i for i, c in enumerate(st.chapters) if int(c.get("time_sec") or 0) <= jump),
+                default=0,
+            )
+        else:
+            st.chapter_idx = 0
+        st.base_position_sec = jump
         st.started_at = time.monotonic()
         st.is_playing = True
         st.is_paused = False
@@ -1409,7 +1604,7 @@ class DoubaoBridge:
         trace.state = "PLAY_COMMAND_SENT"
         trace.title = res.title
         trace.source = res.source
-        pushed = await self._push_url_to_speaker(res.url, seek_sec=seek_sec)
+        pushed = await self._push_url_to_speaker(res.url, seek_sec=0 if jump >= 3 else seek_sec)
         music_player.schedule_preload_next()
 
         # 启动有限次数、总预算 <=10s 的播放超时自动恢复监控（严格绑定 seq 与 token）
@@ -1438,13 +1633,16 @@ class DoubaoBridge:
 
         src_label = f"{res.source}{f'({res.cache_level})' if res.cache_level else ''}"
         part_info = f" [分P {res.part_index + 1}/{res.part_total}]" if res.is_multipart else ""
+        now_playing = st.format_now_playing(pos_sec=jump)
         print(
             f"🎵 播放指令已下发 [{intent.mode}|{src_label}]{part_info}: {res.title} "
             f"({res.duration_sec}s, 检索={res.search_time:.2f}s, 解析={res.parse_time:.2f}s)",
             flush=True,
         )
+        print(f"🎶 当前播放 {now_playing}", flush=True)
         print(trace.format_log(), flush=True)
-        log_chat("action", f"智能点歌[{intent.mode}|{src_label}]：{res.title}")
+        log_chat("action", f"智能点歌[{intent.mode}|{src_label}]：{now_playing}")
+        self._start_chapter_watch(seq)
 
         return {
             "ok": pushed,
@@ -1522,8 +1720,64 @@ class DoubaoBridge:
         pushed = await self._push_url_to_speaker(res.url)
         music_player.schedule_preload_next()
         print(f"⏭️ 切换分P [{new_idx + 1}/{len(st.queue)}]: {res.title}", flush=True)
+        print(f"🎶 当前播放 {st.format_now_playing()}", flush=True)
         log_chat("action", f"切歌[{new_idx + 1}/{len(st.queue)}]：{res.title}")
+        self._start_chapter_watch(seq)
         return {"ok": pushed, "mode": "queue_switch", "title": res.title, "part_index": new_idx, "part_total": len(st.queue), "source": res.source}
+
+    def _should_continue_playlist(self, st: music_player.PlaybackSessionState) -> bool:
+        if len(st.chapters or []) >= 3:
+            return True
+        mode = st.current_intent.mode if st.current_intent else ""
+        return mode in ("artist_collection", "library_radio", "medley", "theme_playlist", "timed_content")
+
+    async def _on_playback_truly_ended(self, reason: str = "playback_ended"):
+        st = music_player.PLAY_STATE
+        st.is_playing = False
+        st.is_paused = False
+        print(f"⏹️ 播放结束 ({reason})", flush=True)
+        await self._reset_speaker_idle(reason)
+
+    async def _continue_after_playlist_end(self):
+        """当前精选/时间轴歌单自然播完后，先换同一歌手下一期，没有则随机下一张曲库歌单。"""
+        st = music_player.PLAY_STATE
+        if self._manual_stop_or_pause or st.is_paused:
+            await self._on_playback_truly_ended("stopped")
+            return
+        skip: set[str] = set()
+        if st.current_result and st.current_result.bvid:
+            skip.add(st.current_result.bvid)
+        artist = ((st.current_intent.artist if st.current_intent else "") or "").strip()
+        more = []
+        if artist:
+            more = [h for h in music_player.SPACE_LIB.lookup_artist(artist) if (h.get("bvid") or "") not in skip]
+        try:
+            if more:
+                print(f"🔁 歌单播完，继续播放 {artist} 下一期", flush=True)
+                prev = st.current_intent
+                intent = music_player.MusicIntent(
+                    action="play", mode="artist_collection",
+                    raw_text=(prev.raw_text if prev else "") or f"播放{artist}的歌",
+                    query=f"{artist}的歌", artist=artist, song="",
+                    search_keyword=(prev.search_keyword if prev else "") or f"{artist} 经典歌曲合集",
+                )
+                res = await self.play_music_intent(
+                    intent, skip_bvids=skip, pick_random_top=True, announce_searching=False,
+                )
+            else:
+                print("🔁 歌单播完，随机下一张曲库歌单", flush=True)
+                res = await self.play_music_intent(
+                    music_player.MusicIntent(
+                        action="play", mode="library_radio",
+                        raw_text="播放音乐", query="随机播放",
+                    ),
+                    skip_bvids=skip, announce_searching=False,
+                )
+            if not res or not res.get("ok") or res.get("cancelled"):
+                await self._on_playback_truly_ended("next_playlist_failed")
+        except Exception as e:
+            print(f"⚠️ 歌单连播失败: {e}", flush=True)
+            await self._on_playback_truly_ended("next_playlist_error")
 
     async def handle_music_control(self, intent: music_player.MusicIntent) -> dict:
         """处理全部音乐语音控制指令：切歌/换合集/换版本/循环模式/暂停继续停止/定时停止/播放记忆"""
@@ -1638,11 +1892,35 @@ class DoubaoBridge:
             asyncio.create_task(self.speak_xiaohe(vkey))
             return {"ok": True, "control": ctrl, "play_mode": st.play_mode}
 
+        # 5b. 换一首：再随机一位歌手、随机一首，随后按该精选顺序播
+        if ctrl == "shuffle_track":
+            return await self.play_music_intent(
+                music_player.MusicIntent(action="play", mode="library_radio", raw_text=intent.raw_text, query="随机播放"),
+                announce_searching=True,
+            )
+
         # 6. 下一首 / 上一首
         if ctrl in ("next", "prev"):
             step = 1 if ctrl == "next" else -1
-            # 6a. 多分P / 视频合集队列 -> 小何并行回复“好的” + 立即精准切分P
-            if len(st.queue) > 1:
+            mixed_queue = len({(it.get("bvid") or "") for it in (st.queue or [])}) > 1
+            cur_bvid = (st.current_result.bvid if st.current_result else "") or ""
+            if (mixed_queue or len(st.chapters) < 3) and cur_bvid:
+                chs = music_player.ensure_chapters_for_bvid(cur_bvid)
+                if len(chs) >= 3:
+                    st.chapters = chs
+                    if st.current_result:
+                        st.queue = [{
+                            "bvid": st.current_result.bvid,
+                            "cid": st.current_result.cid,
+                            "title": st.current_result.title,
+                            "duration": st.current_result.duration_sec,
+                            "part_index": 0,
+                        }]
+                        st.queue_idx = 0
+                    mixed_queue = False
+
+            # 6a. 真多分P（同一 bvid）才切分P；跨视频合集队列不走这里
+            if len(st.queue) > 1 and not mixed_queue and len(st.chapters) < 3:
                 asyncio.create_task(self.speak_xiaohe("haode"))
                 if st.play_mode == "random" and len(st.queue) > 2:
                     choices = [i for i in range(len(st.queue)) if i != st.queue_idx]
@@ -1651,19 +1929,37 @@ class DoubaoBridge:
                     nxt = (st.queue_idx + step) % len(st.queue)
                 return await self._play_queue_index(nxt)
 
-            # 6b. 单个长视频且有可靠时间轴章节 -> 尝试精准章节跳转
+            # 6b. 置顶评论/简介时间轴 -> 从下一首歌的时间点重新拉流
             if len(st.chapters) >= 3:
+                pos = st.estimated_position()
+                if st.chapter_idx == 0 and pos > 20:
+                    for i, c in enumerate(st.chapters):
+                        if int(c.get("time_sec") or 0) <= pos:
+                            st.chapter_idx = i
                 nxt_ch = max(0, min(len(st.chapters) - 1, st.chapter_idx + step))
+                if nxt_ch == st.chapter_idx and step > 0:
+                    nxt_ch = min(len(st.chapters) - 1, st.chapter_idx + 1)
                 target_ch = st.chapters[nxt_ch]
-                ok = await self._seek_speaker_position(target_ch["time_sec"])
-                if ok:
-                    st.chapter_idx = nxt_ch
-                    st.base_position_sec = target_ch["time_sec"]
-                    st.started_at = time.monotonic()
-                    print(f"⏭️ 时间轴切歌 -> {target_ch['title']} ({target_ch['time_sec']}s)", flush=True)
-                    return {"ok": True, "control": ctrl, "mode": "chapter_seek", "chapter": target_ch}
-                asyncio.create_task(self.speak_xiaohe("no_seek"))
-                return {"ok": False, "control": ctrl, "reason": "seek_unsupported"}
+                base_intent = st.current_intent
+                if not base_intent or base_intent.mode == "single":
+                    last_col = music_player.MEMORY.get_last_collection()
+                    if last_col:
+                        base_intent = music_player.MusicIntent(
+                            action="play",
+                            mode="artist_collection",
+                            raw_text=last_col.get("raw_text", ""),
+                            query=last_col.get("query", ""),
+                            artist=last_col.get("artist", ""),
+                            search_keyword=last_col.get("search_keyword", ""),
+                        )
+                if not base_intent:
+                    asyncio.create_task(self.speak_xiaohe("no_next_single"))
+                    return {"ok": False, "control": ctrl, "reason": "no_collection_for_chapter"}
+                print(f"⏭️ 时间轴切歌 -> {target_ch['title']} ({target_ch['time_sec']}s)", flush=True)
+                return await self.play_music_intent(
+                    base_intent, pick_random_top=False,
+                    seek_sec=int(target_ch["time_sec"]), announce_searching=True,
+                )
 
             # 6c. 合集/串烧/歌单且无分P无时间轴 -> 切换下一个候选合集（小何并行回复“好的”）
             if st.current_intent and st.current_intent.mode in ("artist_collection", "medley", "theme_playlist", "timed_content"):
@@ -1766,7 +2062,14 @@ class DoubaoBridge:
         s = re.sub(r"[。！？!?，,\s]+", "", text)
         if len(s) > 10:
             return False
-        return bool(re.search(r"^(休息|休息吧|去休息|去休息吧|先休息|你休息吧|退下|退下吧|拜拜|再见|闭嘴|安静|没事了|不用了|好了|行了|停下|停止)$", s))
+        return bool(re.search(r"^(休息|休息吧|去休息|去休息吧|先休息|你休息吧|退下|退下吧|退出|退出吧|退出小爱|退出小爱同学|拜拜|再见|闭嘴|安静|没事了|不用了|好了|行了|停下|停止)$", s))
+
+    @staticmethod
+    def _is_weather_query(txt: str) -> bool:
+        s = re.sub(r"[。！？!?，,、\s]+", "", txt or "")
+        if not s or re.search(r"(为什么|原理|怎么形成)", s):
+            return False
+        return bool(re.search(r"(天气|气温|下雨|下雪|几度|多少度|冷不冷|热不热|带伞|有没有雨|天气预报)", s))
 
     async def handle_sleep_command(self, text: str):
         print(f"💤 收到休息/退下指令: {text} -> 立即结束会话", flush=True)
@@ -1925,6 +2228,45 @@ class DoubaoBridge:
         self._nav_reply_id = ""
         self._nav_text = ""
 
+    async def _speak_weather(self, ws, query: str, my_seq: int):
+        loc = AST.get("location") or {}
+        city = loc.get("district") or loc.get("city") or "南京"
+        try:
+            text = await asyncio.wait_for(asyncio.to_thread(NAV.weather_report, query, city), timeout=6.0)
+        except Exception as e:
+            print(f"⚠️ 天气查询失败: {e}", flush=True)
+            text = ""
+        if my_seq != self._session_seq or not self.in_session:
+            return
+        text = (text or "").strip()
+        if not text:
+            print("⚠️ 天气未查到，改用豆包回答", flush=True)
+            self._nav_state = ""
+            self._drop_tts = False
+            return
+        print(f"🌤️ 天气：{text}", flush=True)
+        log_chat("assistant", text)
+        self._drop_tts = True
+        self._nav_state = "speak"
+        self._nav_text = text
+        self.last_activity = time.monotonic()
+        try:
+            if ws is not None and self.doubao_ws is ws:
+                sid = self.session_id
+                await ws.send(build_json_frame(500, {"start": True, "content": text, "end": False}, sid))
+                await ws.send(build_json_frame(500, {"start": False, "content": "", "end": True}, sid))
+                await asyncio.sleep(min(5.0, 0.8 + len(text) / 6.0))
+            if self._nav_state == "speak" and my_seq == self._session_seq:
+                pcm = await self._synth_xiaohe_dynamic(text)
+                if pcm and my_seq == self._session_seq:
+                    self.audio_out_queue.put_nowait(pcm)
+                self._nav_state = ""
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"⚠️ 天气播报异常: {e}", flush=True)
+            self._nav_state = ""
+
     def _start_nav(self, ws, intent: amap_nav.NavIntent, raw_text: str, my_seq: int):
         self._reset_nav()
         self._nav_state = "lookup"
@@ -2026,6 +2368,7 @@ class DoubaoBridge:
                     if self._pending_cmd_type or self._drop_tts:
                         continue
                     self.is_bot_speaking = True
+                    self._echo_guard_sec = ECHO_GUARD_SEC
                     self.last_activity = time.monotonic()
                     self._set_led("speak")
                     if f["payload"]:
@@ -2068,6 +2411,9 @@ class DoubaoBridge:
                                 if diag and diag.t_first_interim == 0.0:
                                     diag.t_first_interim = time.monotonic()
                                 clean_interim = self._strip_wakeup_echo_prefix(txt)
+                                if self._is_weather_query(clean_interim):
+                                    self._drop_tts = True
+                                    self._nav_state = "lookup"
                                 # 实时语音预检索（250ms 防抖，仅预热 L2 搜索列表，绝不提前播放）
                                 self._schedule_interim_presearch(clean_interim)
                                 if self._pending_cmd_type:
@@ -2094,12 +2440,23 @@ class DoubaoBridge:
                                 if self._pending_cmd_type:
                                     self._schedule_delayed_command(self._pending_cmd_type, txt)
                                     continue
+                                if self._is_weather_query(txt):
+                                    self._drop_tts = True
+                                    self._nav_state = "lookup"
+                                    self.is_bot_speaking = False
+                                    while not self.audio_out_queue.empty():
+                                        try:
+                                            self.audio_out_queue.get_nowait()
+                                        except Exception:
+                                            break
+                                    asyncio.create_task(self._speak_weather(ws, txt, my_seq))
+                                    continue
                                 if NAV.enabled:
                                     nav_intent = amap_nav.parse_nav_intent(txt, self._nav_last)
                                     if nav_intent:
+                                        self._drop_tts = True
                                         self._start_nav(ws, nav_intent, txt, my_seq)
                                         continue
-                                    self._nav_last = None
                                 # 优先本地毫秒级识别音乐控制/点歌指令，立刻拦截并清空豆包可能正在生成的无关回复（如念歌词）
                                 music_intent = music_player.parse_music_intent(txt)
                                 if not music_intent and self._music_ctx:
@@ -2231,6 +2588,11 @@ class DoubaoBridge:
         async def init_speaker():
             await asyncio.sleep(1.0)
             try:
+                st = music_player.PLAY_STATE
+                if not st.is_playing:
+                    await self._reset_speaker_idle("speaker_connect")
+                elif not self.in_session:
+                    await self._led_off_now()
                 await self.call_xiaoai_rpc(
                     "start_recording",
                     {"pcm": "noop", "channels": 1, "bits_per_sample": 16, "sample_rate": 16000, "period_size": 360, "buffer_size": 1440},
@@ -2321,18 +2683,16 @@ class DoubaoBridge:
                                     diag.filtered_stat.record(out_pcm)
 
                                 if not should_upload:
+                                    if not is_echo_window:
+                                        self._speech_preroll.append(pcm)
                                     if diag:
                                         diag.skip_upload_frames += 1
-                                elif self._connecting_session:
-                                    # 豆包建连期间存入 9.0s 内存环形缓冲（带 cur_seq 隔离），绝不挤掉用户刚说完的指令！
-                                    if len(self._pre_connect_ring) == self._pre_connect_ring.maxlen and diag:
-                                        diag.ring_dropped_frames += 1
-                                    self._pre_connect_ring.append((cur_seq, out_pcm))
                                 else:
-                                    try:
-                                        self.audio_in_queue.put_nowait(out_pcm)
-                                    except asyncio.QueueFull:
-                                        pass
+                                    if self._speech_preroll:
+                                        for pre in self._speech_preroll:
+                                            self._enqueue_upload_pcm(cur_seq, pre, diag)
+                                        self._speech_preroll.clear()
+                                    self._enqueue_upload_pcm(cur_seq, out_pcm, diag)
                             else:
                                 kw = self.kws.feed(pcm)
                                 if kw and kw != "停一下":
@@ -2367,10 +2727,12 @@ class DoubaoBridge:
                                 and self._active_trace.t_player_playing is None
                             ):
                                 self._active_trace.t_player_playing = time.monotonic()
-                            # 监测多分P队列曲目自然播放结束（playing -> idle 且非手动停止/暂停）-> 自动连播下一首
+                            # 监测曲目自然播放结束（playing -> idle 且非手动停止/暂停）
                             st = music_player.PLAY_STATE
                             if prev_state == "playing" and new_state == "idle" and st.is_playing and not st.is_paused and not self._manual_stop_or_pause:
-                                if st.play_mode == "single_loop" and st.current_result:
+                                if self._last_music_push_ts and (time.monotonic() - self._last_music_push_ts) < 3.0:
+                                    pass
+                                elif st.play_mode == "single_loop" and st.current_result:
                                     asyncio.create_task(self._push_url_to_speaker(st.current_result.url))
                                 elif len(st.queue) > 1:
                                     if st.play_mode == "random" and len(st.queue) > 2:
@@ -2379,6 +2741,13 @@ class DoubaoBridge:
                                         nxt = (st.queue_idx + 1) % len(st.queue)
                                     print(f"🔁 分P自然播完，自动连播下一首 [{nxt + 1}/{len(st.queue)}]", flush=True)
                                     asyncio.create_task(self._play_queue_index(nxt))
+                                elif self._should_continue_playlist(st):
+                                    if not (self._playlist_continue_task and not self._playlist_continue_task.done()):
+                                        self._playlist_continue_task = asyncio.create_task(
+                                            self._continue_after_playlist_end()
+                                        )
+                                else:
+                                    asyncio.create_task(self._on_playback_truly_ended("idle"))
                         elif isinstance(ev, dict) and ev.get("event") == "instruction":
                             data = ev.get("data")
                             if isinstance(data, dict) and data.get("NewLine"):
@@ -2402,6 +2771,13 @@ class DoubaoBridge:
             print(f"❌ 音箱连接异常: {e}", flush=True)
         finally:
             init_task.cancel()
+            if self._chapter_watch_task and not self._chapter_watch_task.done():
+                self._chapter_watch_task.cancel()
+            try:
+                if not music_player.PLAY_STATE.is_playing:
+                    await self._reset_speaker_idle("xiaoai_disconnected")
+            except Exception:
+                pass
             await self.stop_doubao_session("xiaoai_disconnected")
             if self.xiaoai_ws is ws:
                 self.xiaoai_ws = None

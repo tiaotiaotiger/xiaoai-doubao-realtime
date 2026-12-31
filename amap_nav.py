@@ -47,7 +47,7 @@ def _clean_place(s: str) -> str:
 def parse_nav_intent(text: str, last: NavIntent | None = None) -> NavIntent | None:
     s = re.sub(r"[。！？!?，,、\s]+", "", text or "")
     s = re.sub(r"^(请问|帮我查一下|帮我查查|帮我看看|帮我|麻烦|我想知道|告诉我|那|那么|嗯|我想问一下|问一下)+", "", s)
-    if not s or len(s) > 40:
+    if not s or len(s) > 52:
         return None
 
     mode = "auto"
@@ -56,7 +56,7 @@ def parse_nav_intent(text: str, last: NavIntent | None = None) -> NavIntent | No
             mode = m
             break
 
-    # 追问：开车呢 / 从南京南站出发
+    # 追问：开车呢 / 从南京南站出发 / 这家公司怎么去 / 我说的是某某
     if last:
         if re.fullmatch(rf"(如果|要是)?({MODE_RE})(去|过去|的话)?(呢|要多久|多久|怎么走|怎么样|需要多久)?", s):
             return NavIntent(last.dest, last.origin, mode)
@@ -65,6 +65,15 @@ def parse_nav_intent(text: str, last: NavIntent | None = None) -> NavIntent | No
             return NavIntent(last.dest, _clean_place(m.group(3)), last.mode)
         if re.fullmatch(r"(要|需要)?(多久|多长时间|多远|多少钱)(呢)?", s):
             return NavIntent(last.dest, last.origin, last.mode)
+        if re.search(r"(这家?公司|这个地方|这个地址|那儿|那里|它)(在哪|在哪里|怎么去|怎么走|路线)?", s) or re.search(
+            r"(现在)?(这个地址|这个地方).*(怎么去|怎么走|怎么坐)", s
+        ):
+            return NavIntent(last.dest, last.origin, mode if mode != "auto" else last.mode)
+        m = re.match(r"^(我说的是|我是说|是去|不是去|改去)(.+)$", s)
+        if m:
+            dest2 = _clean_place(m.group(2))
+            if 2 <= len(dest2) <= 28:
+                return NavIntent(dest2, last.origin, last.mode)
 
     body = re.sub(rf"(如果|要是)?({MODE_RE})(?!站)", "", s)
     body = re.sub(r"^(我们想|我们要|我想|我要|我们|我|想|要)", "", body)
@@ -103,7 +112,7 @@ def parse_nav_intent(text: str, last: NavIntent | None = None) -> NavIntent | No
             dest = m.group(1)
 
     dest = _clean_place(dest)
-    if len(dest) < 2 or len(dest) > 20 or BAD_DEST.match(dest) or re.match(r"^(这|那|它|他|她|你)", dest):
+    if len(dest) < 2 or len(dest) > 28 or BAD_DEST.match(dest) or re.match(r"^(这|那|它|他|她|你)", dest):
         return None
     if re.search(r"(怎么|什么|为什么|可以|能不能|好吃|好玩|天气|电影|音乐|歌|今天|明天|昨天|早上|晚上|现在|时候)", dest):
         return None
@@ -283,6 +292,101 @@ class AmapNav:
         if fee:
             text += f"，票价约{fee:g}元"
         return text + "。"
+
+    @staticmethod
+    def _txt(v) -> str:
+        if v is None or isinstance(v, (list, dict)):
+            return ""
+        return str(v).strip()
+
+    _WEATHER_ALIAS = {"桂枝": "贵池", "贵职": "贵池", "贵池": "贵池"}
+    _WEATHER_SKIP = ("今天", "明天", "后天", "现在", "早上", "晚上", "外面", "本地", "咱们", "我们", "一下", "什么", "这个")
+
+    def _weather_cities(self, query: str, default_city: str) -> list[str]:
+        s = re.sub(r"[。！？!?，,、\s]+", "", query or "")
+        named = ""
+        km = re.search(r"(天气|气温|多少度|几度|下雨)", s)
+        if km:
+            tail = re.sub(r"的$", "", s[: km.start()])
+            tail = re.sub(r"(今天|明天|后天|现在|早上|晚上|今儿|明儿)$", "", tail)
+            tail = re.sub(r"的$", "", tail)
+            for n in (3, 4, 2):
+                if len(tail) < n:
+                    continue
+                cand = tail[-n:]
+                if cand in self._WEATHER_SKIP:
+                    continue
+                if cand.endswith(("市", "区", "县", "旗")) and n >= 3:
+                    named = self._WEATHER_ALIAS.get(cand, cand)
+                    break
+                if n == 2:
+                    named = self._WEATHER_ALIAS.get(cand, cand)
+                    break
+        raw = named or default_city or self.city
+        out = []
+        for c in (raw, raw[:-1] if raw.endswith(("市", "区", "县", "旗")) else ""):
+            if c and c not in out:
+                out.append(c)
+        return out
+
+    def _weather_live(self, city: str) -> str:
+        data = self._get("/v3/weather/weatherInfo", city=city, extensions="base")
+        lives = data.get("lives") or []
+        if not lives:
+            return ""
+        w = lives[0]
+        place = self._txt(w.get("city")) or city
+        weather = self._txt(w.get("weather"))
+        temp = self._txt(w.get("temperature"))
+        wind = self._txt(w.get("winddirection"))
+        power = self._txt(w.get("windpower"))
+        text = f"{place}现在{weather}，{temp}度"
+        if wind:
+            text += f"，{wind}风{power}级" if power else f"，{wind}风"
+        return text + "。"
+
+    def _weather_cast(self, city: str, day_idx: int) -> str:
+        data = self._get("/v3/weather/weatherInfo", city=city, extensions="all")
+        forecasts = data.get("forecasts") or []
+        if not forecasts:
+            return ""
+        f0 = forecasts[0]
+        casts = f0.get("casts") or []
+        if day_idx >= len(casts):
+            return ""
+        c = casts[day_idx]
+        place = self._txt(f0.get("city")) or city
+        label = ("今天", "明天", "后天")[day_idx]
+        dw, nw = self._txt(c.get("dayweather")), self._txt(c.get("nightweather"))
+        dt, nt = self._txt(c.get("daytemp")), self._txt(c.get("nighttemp"))
+        wtxt = dw if dw == nw or not nw else f"{dw}转{nw}"
+        if nt and dt:
+            return f"{place}{label}{wtxt}，{nt}到{dt}度。"
+        return f"{place}{label}{wtxt}。"
+
+    def weather_report(self, query: str, default_city: str = "") -> str:
+        if not self.key:
+            return ""
+        s = re.sub(r"[。！？!?，,、\s]+", "", query or "")
+        day_idx = None
+        if "后天" in s:
+            day_idx = 2
+        elif "明天" in s:
+            day_idx = 1
+        elif "今天" in s and re.search(r"(今天.*(天气|气温|下雨)|天气预报)", s):
+            day_idx = 0
+        last_err = None
+        for city in self._weather_cities(query, default_city):
+            try:
+                text = self._weather_cast(city, day_idx) if day_idx is not None else self._weather_live(city)
+            except Exception as e:
+                last_err = e
+                text = ""
+            if text:
+                return text
+        if last_err:
+            raise last_err
+        return ""
 
     def plan(self, intent: NavIntent, raw_text: str = "") -> str:
         o = self.find_place(intent.origin) if intent.origin else self.home

@@ -26,5 +26,14 @@
     "host": "0.0.0.0",
     "port": 4399,
     "models_dir": "../examples/xiaozhi/xiaozhi/models"
+  },
+  "music": {
+    "library_spaces": [
+      {
+        "mid": 1752712678,
+        "url": "https://space.bilibili.com/1752712678/lists",
+        "skip_title_keywords": ["文字"]
+      }
+    ]
   }
 }

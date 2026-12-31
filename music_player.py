@@ -47,7 +47,21 @@ MUSIC_DIR = os.path.join(BASE_DIR, "music")
 AUTO_CACHE_DIR = os.path.join(MUSIC_DIR, ".auto_cache")
 STATE_FILE = os.path.join(BASE_DIR, "music_state.json")
 INDEX_FILE = os.path.join(BASE_DIR, "music_index.json")
+LIBRARY_FILE = os.path.join(BASE_DIR, "music_library.json")
 MUSIC_HTTP_PORT = 4398
+_BILI_LOCALE_JSON = json.dumps(
+    {"c_locale": {"language": "zh", "script": "Hans"}, "always_translate": False},
+    separators=(",", ":"),
+)
+_BILI_DEVICE_JSON = json.dumps(
+    {"platform": "web", "device": "pc", "spmid": "333.1387", "mobi_app": "web_cn"},
+    separators=(",", ":"),
+)
+_LIB_SKIP_LABELS = {
+    "绝美戏腔", "魔力歌", "2g神曲", "甜歌", "1986", "1985", "sunshine",
+    "have a nice day", "can’t beat this heart up", "can't beat this heart up",
+    "叶问宗师", "高进作词", "唐恬",
+}
 AUDIO_EXTS = (".m4a", ".mp3", ".aac", ".wav", ".flac", ".ogg")
 MAX_CACHE_FILE_BYTES = 20 * 1024 * 1024   # 单文件超过 20MB 纯流式播放，不落盘
 MAX_AUTO_CACHE_BYTES = 500 * 1024 * 1024  # L4 自动缓存总容量上限 500MB（LRU 淘汰）
@@ -282,6 +296,7 @@ class PlayResult:
     bandwidth: int = 0
     token: str = ""
     error: str = ""
+    start_sec: int = 0
 
 
 # ==================== 中文数字与时长解析 ====================
@@ -375,18 +390,23 @@ class LocalMediaIndex:
         if not result.bvid or not result.cid or result.source != "B站":
             return
         now = time.time()
-        bvid_rec = {
-            "bvid": result.bvid,
-            "cid": result.cid,
-            "title": result.title,
-            "duration": result.duration_sec,
-            "is_multipart": result.is_multipart,
-            "part_total": result.part_total,
-            "queue_items": (queue_items or [])[:100] if result.is_multipart else [],
-            "chapters": (result.chapters or [])[:50],
-            "updated_at": now,
-        }
         with self.lock:
+            old = self.data["by_bvid"].get(result.bvid) or {}
+            chs = (result.chapters or [])[:50] or list(old.get("chapters") or [])[:50]
+            bvid_rec = {
+                "bvid": result.bvid,
+                "cid": result.cid,
+                "title": result.title,
+                "duration": result.duration_sec,
+                "is_multipart": result.is_multipart,
+                "part_total": result.part_total,
+                "queue_items": [
+                    it for it in (queue_items or [])[:100]
+                    if not it.get("bvid") or it.get("bvid") == result.bvid
+                ] if result.is_multipart else [],
+                "chapters": chs,
+                "updated_at": now,
+            }
             self.data["by_bvid"][result.bvid] = bvid_rec
             if len(self.data["by_bvid"]) > 400:
                 oldest = sorted(self.data["by_bvid"].items(), key=lambda x: x[1].get("updated_at", 0))[:80]
@@ -410,6 +430,18 @@ class LocalMediaIndex:
                         self.data["by_intent"].pop(k, None)
             self._save()
 
+    def put_chapters(self, bvid: str, chapters: list[dict]):
+        if not bvid or not chapters:
+            return
+        with self.lock:
+            rec = self.data["by_bvid"].get(bvid)
+            if not rec:
+                rec = {"bvid": bvid, "cid": 0, "title": "", "duration": 0, "queue_items": []}
+                self.data["by_bvid"][bvid] = rec
+            rec["chapters"] = chapters[:50]
+            rec["updated_at"] = time.time()
+            self._save()
+
     def invalidate_bvid(self, bvid: str):
         if not bvid:
             return
@@ -422,6 +454,398 @@ class LocalMediaIndex:
 
 
 MEDIA_INDEX = LocalMediaIndex()
+
+
+def _music_cfg() -> dict:
+    try:
+        with open(os.path.join(BASE_DIR, "config.json"), "r", encoding="utf-8") as fp:
+            return (json.load(fp) or {}).get("music") or {}
+    except Exception:
+        return {}
+
+
+def _bili_space_params(extra: Optional[dict] = None) -> dict:
+    params = {
+        "web_location": "333.1387",
+        "x-bili-locale-json": _BILI_LOCALE_JSON,
+        "x-bili-device-req-json": _BILI_DEVICE_JSON,
+    }
+    if extra:
+        params.update(extra)
+    return params
+
+
+def _lib_split_aliases(raw: str) -> list[str]:
+    raw = re.sub(r"[·・.]第[一二三四五六七八九十0-9]+期", "", raw or "").strip()
+    raw = raw.strip("】【[] ")
+    if not raw:
+        return []
+    names = [raw]
+    m = re.match(r"^(.+?)[（(]([^）)]+)[）)]$", raw)
+    if m:
+        names = [m.group(1).strip(), m.group(2).strip()]
+    out: list[str] = []
+    for n in names:
+        n = n.strip(" ·・-")
+        if not n:
+            continue
+        out.append(n)
+        m2 = re.match(r"^([A-Za-z][A-Za-z0-9 .&'’\-.]{1,40}?)([\u4e00-\u9fff·・]{2,16})$", n)
+        if m2:
+            out.extend([m2.group(1).strip(), m2.group(2).strip()])
+        m3 = re.match(r"^([\u4e00-\u9fff·・]{2,16})([A-Za-z][A-Za-z0-9 .&'’\-.]{1,40})$", n)
+        if m3:
+            out.extend([m3.group(1).strip(), m3.group(2).strip()])
+    seen, uniq = set(), []
+    for n in out:
+        k = n.casefold()
+        if k not in seen:
+            seen.add(k)
+            uniq.append(n)
+    return uniq
+
+
+def _lib_artists_of(title: str, duration: int) -> list[str]:
+    if "作词" in title or "盘点" in title or "魔力歌先生" in title:
+        return []
+    m = re.match(r"【([^】]{1,40})】", title or "")
+    if not m:
+        m2 = re.match(r"^(.{2,20}?)\s*[-—–]\s*(.{2,20})$", title or "")
+        if m2 and duration and duration < 600:
+            artist = m2.group(2).strip()
+            return [artist] if artist else []
+        return []
+    raw = m.group(1).strip()
+    if raw.casefold() in _LIB_SKIP_LABELS:
+        return []
+    if duration and duration < 900 and "精选" not in title:
+        return []
+    return [n for n in _lib_split_aliases(raw) if n.casefold() not in _LIB_SKIP_LABELS]
+
+
+class SpaceMusicLibrary:
+    """指定 B 站 UP 合集曲库：按歌手命中精选，跳过全站搜索。"""
+
+    REFRESH_TTL = 24 * 3600.0
+
+    def __init__(self, path: str = LIBRARY_FILE):
+        self.path = path
+        self.lock = threading.Lock()
+        self.data: dict[str, Any] = {
+            "mid": 0, "up_name": "", "source_url": "", "updated_at": 0,
+            "videos": [], "by_artist": {}, "aliases": {},
+        }
+        self._load()
+
+    def _load(self):
+        try:
+            if os.path.exists(self.path):
+                with open(self.path, "r", encoding="utf-8") as fp:
+                    loaded = json.load(fp)
+                if isinstance(loaded, dict):
+                    self.data.update(loaded)
+        except Exception:
+            pass
+
+    def _save(self):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fp:
+                json.dump(self.data, fp, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def has_artist(self, name: str) -> bool:
+        low = (name or "").strip().casefold()
+        if not low:
+            return False
+        aliases = self.data.get("aliases") or {}
+        by_artist = self.data.get("by_artist") or {}
+        return low in aliases or any(k.casefold() == low for k in by_artist)
+
+    def canonical_artist(self, name: str) -> str:
+        low = (name or "").strip().casefold()
+        return (self.data.get("aliases") or {}).get(low) or (name or "").strip()
+
+    def lookup_artist(self, name: str) -> list[dict]:
+        if not name:
+            return []
+        can = self.canonical_artist(name)
+        bvids = (self.data.get("by_artist") or {}).get(can) or []
+        if not bvids:
+            low = name.strip().casefold()
+            for k, vs in (self.data.get("by_artist") or {}).items():
+                if k.casefold() == low:
+                    bvids = vs
+                    break
+        vmap = {v.get("bvid"): v for v in (self.data.get("videos") or []) if v.get("bvid")}
+        hits = []
+        for bvid in bvids:
+            rec = vmap.get(bvid)
+            if rec and int(rec.get("duration") or 0) >= 600:
+                hits.append(dict(rec))
+        return hits
+
+    def lookup_single(self, artist: str, song: str) -> Optional[dict]:
+        if not artist or not song or len(song) < 2:
+            return None
+        a_low, s_low = artist.casefold(), song.casefold()
+        for rec in self.data.get("videos") or []:
+            dur = int(rec.get("duration") or 0)
+            if dur < 60 or dur > 540:
+                continue
+            title = rec.get("title") or ""
+            if s_low in title.casefold() and (
+                a_low in title.casefold() or a_low in " ".join(rec.get("artists") or []).casefold()
+            ):
+                return dict(rec)
+        return None
+
+    def get_video(self, bvid: str) -> Optional[dict]:
+        if not bvid:
+            return None
+        for rec in self.data.get("videos") or []:
+            if rec.get("bvid") == bvid:
+                return dict(rec)
+        return None
+
+    def put_chapters(self, bvid: str, chapters: list[dict], aid: int = 0):
+        if not bvid or not chapters:
+            return
+        with self.lock:
+            found = False
+            for rec in self.data.get("videos") or []:
+                if rec.get("bvid") == bvid:
+                    rec["chapters"] = chapters
+                    rec["chapters_checked_at"] = time.time()
+                    if aid:
+                        rec["aid"] = int(aid)
+                    found = True
+                    break
+            if found:
+                self._save()
+
+    def lookup_song_chapter(self, artist: str, song: str) -> Optional[tuple[dict, dict, list]]:
+        if not artist or not song or len(song) < 2:
+            return None
+        for rec in self.lookup_artist(artist):
+            chs = rec.get("chapters") or []
+            hit = _match_chapter(chs, song)
+            if hit:
+                return rec, hit, chs
+        return None
+
+    def lookup_song_by_title(
+        self, song: str, prefer_bvid: str = "", prefer_artist: str = "",
+    ) -> Optional[tuple[dict, dict, list]]:
+        """无歌手时按歌名在已缓存时间轴里精确匹配，不走 B 站搜索。"""
+        song_n = re.sub(r"[\s《》\"'“”]+", "", (song or "")).strip()
+        if len(song_n) < 2:
+            return None
+        song_low = song_n.casefold()
+        prefer_artist_low = (prefer_artist or "").strip().casefold()
+        exact: list[tuple[dict, dict, list]] = []
+        with self.lock:
+            videos = list(self.data.get("videos") or [])
+        for rec in videos:
+            chs = rec.get("chapters") or []
+            if len(chs) < 3:
+                continue
+            for ch in chs:
+                title = re.sub(r"^(第?\d+首|[0-9]+[、.．])", "", ch.get("title") or "").strip()
+                if title and title.casefold() == song_low:
+                    exact.append((rec, ch, chs))
+                    break
+        if not exact:
+            return None
+        if prefer_bvid:
+            for item in exact:
+                if item[0].get("bvid") == prefer_bvid:
+                    return item
+        if prefer_artist_low:
+            for item in exact:
+                arts = [a.casefold() for a in (item[0].get("artists") or [])]
+                if prefer_artist_low in arts:
+                    return item
+        exact.sort(key=lambda x: int(x[0].get("pubdate") or 0), reverse=True)
+        return exact[0]
+
+    def pick_random_lib_track(self, avoid_bvid: str = "") -> Optional[tuple[dict, dict, list, str]]:
+        """随机一位曲库歌手 + 随机一首（优先已有时间轴），随后按该精选顺序连播。"""
+        vmap = {v.get("bvid"): v for v in (self.data.get("videos") or []) if v.get("bvid")}
+        cached: list[tuple[str, dict]] = []
+        uncached: list[tuple[str, dict]] = []
+        for artist, bvids in (self.data.get("by_artist") or {}).items():
+            rec = None
+            for bvid in bvids or []:
+                row = vmap.get(bvid)
+                if row and int(row.get("duration") or 0) >= 600:
+                    rec = row
+                    break
+            if not rec:
+                continue
+            bucket = cached if len(rec.get("chapters") or []) >= 3 else uncached
+            bucket.append((artist, rec))
+        pool = cached or uncached
+        if avoid_bvid and len(pool) > 1:
+            others = [(a, r) for a, r in pool if r.get("bvid") != avoid_bvid]
+            if others:
+                pool = others
+        if not pool:
+            return None
+        artist, rec = random.choice(pool)
+        chs = list(rec.get("chapters") or [])
+        if len(chs) < 3:
+            chs = ensure_chapters_for_bvid(rec.get("bvid") or "")
+        if len(chs) >= 3:
+            ch = random.choice(chs)
+            return rec, ch, chs, artist
+        return rec, {"time_sec": 0, "title": rec.get("title") or artist}, [], artist
+
+    def needs_refresh(self) -> bool:
+        cfg = _music_cfg()
+        spaces = cfg.get("library_spaces") or [{"mid": 1752712678}]
+        if not spaces:
+            return False
+        updated = float(self.data.get("updated_at") or 0)
+        return time.time() - updated > self.REFRESH_TTL or not (self.data.get("videos") or [])
+
+    def refresh(self, force: bool = False) -> bool:
+        if not force and not self.needs_refresh():
+            return False
+        cfg = _music_cfg()
+        spaces = cfg.get("library_spaces") or [{"mid": 1752712678}]
+        skip_kw = []
+        for sp in spaces:
+            skip_kw.extend(sp.get("skip_title_keywords") or ["文字"])
+        _bili_ensure_cookies()
+        videos: dict[str, dict] = {}
+        old_map = {v.get("bvid"): v for v in (self.data.get("videos") or []) if v.get("bvid")}
+        up_name = self.data.get("up_name") or ""
+        mid = 0
+        source_url = ""
+        for sp in spaces:
+            mid = int(sp.get("mid") or 0)
+            if not mid:
+                continue
+            source_url = sp.get("url") or f"https://space.bilibili.com/{mid}/lists"
+            try:
+                with _BILI.get(
+                    "https://api.bilibili.com/x/polymer/web-space/seasons_series_list",
+                    params=_bili_space_params({"mid": mid, "page_size": 20, "page_num": 1}),
+                    timeout=12,
+                ) as resp:
+                    body = resp.json()
+            except Exception:
+                continue
+            if body.get("code") != 0:
+                print(f"曲库刷新失败 mid={mid} code={body.get('code')}", flush=True)
+                continue
+            items = (body.get("data") or {}).get("items_lists") or {}
+            for block, id_key, kind in (
+                (items.get("seasons_list") or [], "season_id", "season"),
+                (items.get("series_list") or [], "series_id", "series"),
+            ):
+                for entry in block:
+                    meta = entry.get("meta") or {}
+                    title = meta.get("name") or meta.get("title") or ""
+                    if any(k in title for k in skip_kw):
+                        continue
+                    cid = meta.get(id_key)
+                    if not cid:
+                        continue
+                    for rec in self._iter_archives(mid, kind, int(cid)):
+                        bvid = rec.get("bvid")
+                        if bvid:
+                            videos[bvid] = rec
+            if not up_name:
+                up_name = "music跨世代" if mid == 1752712678 else str(mid)
+        if not videos:
+            return False
+        by_artist: dict[str, list[str]] = {}
+        aliases: dict[str, str] = {}
+        items_out = []
+        for bvid, it in videos.items():
+            arts = _lib_artists_of(it.get("title") or "", int(it.get("duration") or 0))
+            old = old_map.get(bvid) or {}
+            rec = {
+                "bvid": bvid,
+                "aid": int(it.get("aid") or old.get("aid") or 0),
+                "title": it.get("title") or "",
+                "duration": int(it.get("duration") or 0),
+                "pubdate": int(it.get("pubdate") or 0),
+                "artists": arts,
+                "chapters": old.get("chapters") or [],
+                "chapters_checked_at": float(old.get("chapters_checked_at") or 0),
+            }
+            items_out.append(rec)
+            if not arts:
+                continue
+            canonical = arts[0]
+            for a in arts:
+                aliases[a.casefold()] = canonical
+                bucket = by_artist.setdefault(canonical, [])
+                if bvid not in bucket:
+                    bucket.append(bvid)
+        items_out.sort(key=lambda x: x.get("pubdate") or 0, reverse=True)
+        vpub = {x["bvid"]: x.get("pubdate") or 0 for x in items_out}
+        for k, bvs in by_artist.items():
+            by_artist[k] = sorted(bvs, key=lambda b: vpub.get(b, 0), reverse=True)
+        with self.lock:
+            self.data = {
+                "mid": mid,
+                "up_name": up_name,
+                "source_url": source_url,
+                "updated_at": time.time(),
+                "video_count": len(items_out),
+                "artist_count": len(by_artist),
+                "videos": items_out,
+                "by_artist": by_artist,
+                "aliases": aliases,
+            }
+            self._save()
+        print(f"📚 已刷新 B 站曲库：{up_name} {len(items_out)} 条 / {len(by_artist)} 位歌手", flush=True)
+        return True
+
+    def _iter_archives(self, mid: int, kind: str, cid: int):
+        page, total = 1, 1
+        while (page - 1) * 50 < total and page <= 40:
+            try:
+                if kind == "season":
+                    url = "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list"
+                    params = _bili_space_params({
+                        "mid": mid, "season_id": cid, "sort_reverse": "false",
+                        "page_num": page, "page_size": 50,
+                    })
+                else:
+                    url = "https://api.bilibili.com/x/series/archives"
+                    params = _bili_space_params({
+                        "mid": mid, "series_id": cid, "only_normal": "true",
+                        "sort": "desc", "pn": page, "ps": 50,
+                    })
+                with _BILI.get(url, params=params, timeout=12) as resp:
+                    body = resp.json()
+            except Exception:
+                break
+            if body.get("code") != 0:
+                break
+            data = body.get("data") or {}
+            pg = data.get("page") or {}
+            total = int(pg.get("total") or pg.get("count") or 0)
+            for a in data.get("archives") or []:
+                yield {
+                    "bvid": a.get("bvid"),
+                    "aid": int(a.get("aid") or 0),
+                    "title": a.get("title") or "",
+                    "duration": int(a.get("duration") or 0),
+                    "pubdate": int(a.get("pubdate") or 0),
+                }
+            page += 1
+            time.sleep(0.12)
+
+
+SPACE_LIB = SpaceMusicLibrary()
 
 
 # ==================== 播放记忆与历史管理 ====================
@@ -464,6 +888,8 @@ class PlaybackMemory:
         if not low:
             return False
         if low in KNOWN_ARTISTS:
+            return True
+        if SPACE_LIB.has_artist(name):
             return True
         return low in {a.casefold() for a in self.data.get("learned_artists", [])}
 
@@ -602,6 +1028,35 @@ class PlaybackSessionState:
             return self.base_position_sec
         return self.base_position_sec + int(time.monotonic() - self.started_at)
 
+    def chapter_index_at(self, pos_sec: int) -> int:
+        idx = 0
+        for i, c in enumerate(self.chapters or []):
+            if int(c.get("time_sec") or 0) <= int(pos_sec or 0):
+                idx = i
+            else:
+                break
+        return idx
+
+    def format_now_playing(self, pos_sec: Optional[int] = None) -> str:
+        artist = ""
+        if self.current_intent:
+            artist = (self.current_intent.artist or "").strip()
+        chs = self.chapters or []
+        if len(chs) >= 1:
+            idx = self.chapter_idx
+            if pos_sec is not None:
+                idx = self.chapter_index_at(pos_sec)
+            idx = min(max(0, idx), len(chs) - 1)
+            raw = chs[idx].get("title") or ""
+            title = re.sub(r"^(第?\d+首|[0-9]+[、.．])", "", raw).strip() or raw.strip()
+            name = f"{artist}《{title}》" if artist and title else (f"《{title}》" if title else "")
+            if name:
+                return f"{name} [{idx + 1}/{len(chs)}]"
+        col = (self.current_result.title if self.current_result else "") or ""
+        if artist and col:
+            return f"{artist} / {col}"
+        return col or artist or "未知曲目"
+
 
 PLAY_STATE = PlaybackSessionState()
 
@@ -620,6 +1075,8 @@ def _canonical_artist(name: str) -> str:
     raw = (name or "").strip()
     if not raw:
         return ""
+    if SPACE_LIB.has_artist(raw):
+        return SPACE_LIB.canonical_artist(raw)
     hits = [a for a in KNOWN_ARTISTS if raw.casefold().startswith(a) and len(raw) - len(a) <= 4]
     if hits:
         hits.sort(key=len, reverse=True)
@@ -632,6 +1089,12 @@ def _detect_artist_in_text(text: str) -> str:
     matches = [a for a in KNOWN_ARTISTS if a in low]
     for a in MEMORY.data.get("learned_artists", []):
         if a.casefold() in low:
+            matches.append(a)
+    for alias, can in (SPACE_LIB.data.get("aliases") or {}).items():
+        if alias and alias in low and (len(alias) >= 3 or not alias.isascii()):
+            matches.append(can)
+    for a in (SPACE_LIB.data.get("by_artist") or {}):
+        if a and a.casefold() in low:
             matches.append(a)
     if not matches:
         return ""
@@ -666,7 +1129,8 @@ def parse_music_intent(raw_text: str) -> Optional[MusicIntent]:
         (r"^(单曲循环|开启单曲循环|循环播放这首歌)$", "loop_single"),
         (r"^(随机播放|开启随机播放)$", "loop_random"),
         (r"^(顺序播放|列表循环|开启顺序播放)$", "loop_order"),
-        (r"^(下一首|切歌|换一首|下一曲|放下一首)$", "next"),
+        (r"^(换一首|换个歌|换首歌|换一首歌|再换一首|随便换一首)$", "shuffle_track"),
+        (r"^(下一首|切歌|下一曲|放下一首)$", "next"),
         (r"^(上一首|上一曲|放上一首)$", "prev"),
         (r"^(暂停播放|暂停音乐|暂停一下|暂停)$", "pause"),
         (r"^(继续播放|恢复播放|继续放|继续听)$", "resume"),
@@ -693,8 +1157,8 @@ def parse_music_intent(raw_text: str) -> Optional[MusicIntent]:
     body = re.sub(r"[《》\"'“”]+", " ", body)
     body = re.sub(r"\s+", " ", body).strip()
     body = re.sub(r"(吧|呀|哦|喔)+$", "", body).strip()
-    if not body or body in ("一首", "首", "一首歌", "歌", "一个", "一曲", "音乐", "歌曲"):
-        return MusicIntent(action="play", mode="single", raw_text=raw_text, query="")
+    if not body or body in ("一首", "首", "一首歌", "歌", "一个", "一曲", "音乐", "歌曲", "随便", "随便一首"):
+        return MusicIntent(action="play", mode="library_radio", raw_text=raw_text, query="随机播放")
 
     version_pref = ""
     if any(w in body.casefold() for w in ("翻唱", "cover")):
@@ -1181,9 +1645,12 @@ class _MusicHandler(http.server.SimpleHTTPRequestHandler):
 
     def _serve_adts_remux_stream(self, meta: dict, trace: Optional[PerfTrace]):
         """零转码实时拆包：B站 DASH fMP4 -> 标准 ADTS AAC 流（1次连接、秒出声、单曲同步落盘 L4 .aac 缓存）"""
+        start_sec = int(meta.get("start_sec") or 0)
         urls_to_try = [meta["url"]] + list(meta.get("backup_urls") or [])
         headers = dict(meta.get("headers") or {})
         headers["Range"] = "bytes=0-"
+        if start_sec >= 3 and self._serve_adts_url_seek(meta, urls_to_try, headers, trace, start_sec):
+            return
 
         # 0. 高效低延迟 CDN 建连 + FFmpeg 低延迟零转码 ADTS 拆包（首包 4KB 立即 flush）
         t_cdn0 = time.monotonic()
@@ -1354,6 +1821,69 @@ class _MusicHandler(http.server.SimpleHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _serve_adts_url_seek(self, meta: dict, urls: list[str], headers: dict, trace: Optional[PerfTrace], start_sec: int) -> bool:
+        """从指定秒开始解封装（置顶评论时间轴切歌），避免音箱 HTTP 流 seek 失败。"""
+        ua = headers.get("User-Agent") or _BASE_HEADERS["User-Agent"]
+        ref = headers.get("Referer") or _BASE_HEADERS["Referer"]
+        header_str = f"Referer: {ref}\r\nUser-Agent: {ua}\r\n"
+        proc = None
+        for remote_url in urls:
+            try:
+                t_ff0 = time.monotonic()
+                proc = subprocess.Popen(
+                    [
+                        FFMPEG_BIN, "-loglevel", "error",
+                        "-ss", str(start_sec),
+                        "-headers", header_str,
+                        "-user_agent", ua,
+                        "-i", remote_url,
+                        "-vn", "-c:a", "copy", "-f", "adts", "pipe:1",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+                first_out = proc.stdout.read(4096) if proc.stdout else b""
+                if not first_out:
+                    proc.kill()
+                    proc = None
+                    continue
+                if trace:
+                    trace.first_adts_ms = (time.monotonic() - t_ff0) * 1000.0
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/aac")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                chunk = first_out
+                first_flushed = False
+                while chunk:
+                    self.wfile.write(chunk)
+                    if not first_flushed:
+                        self.wfile.flush()
+                        first_flushed = True
+                    if trace:
+                        if trace.t_proxy_first_byte is None:
+                            trace.t_proxy_first_byte = time.monotonic()
+                            trace.state = "PROXY_FIRST_BYTE"
+                        trace.bytes_sent += len(chunk)
+                        if trace.t_playback_progressing is None and trace.bytes_sent >= 131072:
+                            trace.t_playback_progressing = time.monotonic()
+                            trace.state = "PLAYBACK_PROGRESSING"
+                            print(f"🎶 [PLAYBACK_PROGRESSING] {trace.format_log()}", flush=True)
+                    chunk = proc.stdout.read(16384)
+                return True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return True
+            except Exception as e:
+                print(f"⚠️ 时间轴跳转解封装失败 {type(e).__name__}", flush=True)
+            finally:
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    proc = None
+        return False
+
     def _stream_from_upstream(
         self, resp, chunk_iter, status_code: int, up_headers: dict,
         meta: dict, tmp_path: Optional[str], save_path: Optional[str], trace: Optional[PerfTrace],
@@ -1519,10 +2049,25 @@ def start_music_http_server():
     t.start()
     _http_started = True
     threading.Thread(target=_bili_warmup, daemon=True).start()
+    def _lib_boot():
+        n = len(SPACE_LIB.data.get("by_artist") or {})
+        if n:
+            print(f"📚 本地 B 站曲库已加载：{SPACE_LIB.data.get('up_name') or ''} {n} 位歌手", flush=True)
+        try:
+            SPACE_LIB.refresh(force=False)
+        except Exception as exc:
+            print(f"曲库后台刷新失败 {type(exc).__name__}", flush=True)
+    threading.Thread(target=_lib_boot, daemon=True).start()
     print(f"🎵 高性能音乐流式代理(预缓冲复用+四级缓存)已启动: http://{get_lan_ip()}:{MUSIC_HTTP_PORT}", flush=True)
 
 
-def find_local_song(query: str, mode: str = "single", version_pref: str = "") -> Optional[tuple[str, str]]:
+def find_local_song(
+    query: str,
+    mode: str = "single",
+    version_pref: str = "",
+    include_user: bool = True,
+    include_auto_cache: bool = True,
+) -> Optional[tuple[str, str]]:
     """
     L4 本地单曲检索：优先用户自有目录 MUSIC_DIR，其次自动缓存 AUTO_CACHE_DIR。
     返回 (相对 URL 路径, 歌曲展示名) 或 None。仅单曲模式且非翻唱/DJ 允许命中。
@@ -1533,10 +2078,11 @@ def find_local_song(query: str, mode: str = "single", version_pref: str = "") ->
     if not tokens:
         return None
 
-    search_dirs = [
-        (MUSIC_DIR, ""),
-        (AUTO_CACHE_DIR, ".auto_cache/"),
-    ]
+    search_dirs = []
+    if include_user:
+        search_dirs.append((MUSIC_DIR, ""))
+    if include_auto_cache:
+        search_dirs.append((AUTO_CACHE_DIR, ".auto_cache/"))
     best = None
     best_score = 0
     for d, url_prefix in search_dirs:
@@ -1812,21 +2358,179 @@ def _score_bili_candidates(results: list[dict], intent: MusicIntent) -> list[dic
     return scored
 
 
-def _extract_chapters_from_view(view_data: dict) -> list[dict]:
-    desc = view_data.get("desc") or ""
-    chapters = []
-    seen_ts = set()
-    for line in desc.splitlines():
-        m = re.search(r"(?:^|\s)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*[-—–·、.\s]*(.{1,40})", line.strip())
-        if not m:
+_BV_XOR = 23442827791579
+_BV_MASK = 2251799813685247
+_BV_DATA = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf"
+_BV_MAP = {ch: i for i, ch in enumerate(_BV_DATA)}
+
+
+def _bvid_to_aid(bvid: str) -> int:
+    raw = (bvid or "").strip()
+    if len(raw) < 12 or not raw.startswith("BV"):
+        return 0
+    chars = list(raw)
+    try:
+        chars[3], chars[9] = chars[9], chars[3]
+        chars[4], chars[7] = chars[7], chars[4]
+        tmp = 0
+        for ch in chars[3:]:
+            tmp = tmp * 58 + _BV_MAP[ch]
+        return int((tmp & _BV_MASK) ^ _BV_XOR)
+    except Exception:
+        return 0
+
+
+def _clock_to_sec(hms: tuple[str, str, Optional[str]]) -> int:
+    a, b, c = hms
+    if c is not None:
+        return int(a) * 3600 + int(b) * 60 + int(c)
+    return int(a) * 60 + int(b)
+
+
+def _extract_chapters_from_text(text: str) -> list[dict]:
+    """解析简介/置顶评论里的时间轴。兼容 01、西厢3：32 与 1、00：00/ 2、03：47。"""
+    raw = (text or "").replace("：", ":")
+    if not raw:
+        return []
+    chapters: list[dict] = []
+    seen_ts: set[int] = set()
+    pat = re.compile(
+        r"(?:^|[/\s　:：])(\d{1,2})\s*[、,.．]\s*([^\d/]{0,40}?)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?",
+        re.M,
+    )
+    for m in pat.finditer(raw):
+        sec = _clock_to_sec((m.group(3), m.group(4), m.group(5)))
+        if sec in seen_ts:
             continue
-        sec = (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))) if m.group(3) else (int(m.group(1)) * 60 + int(m.group(2)))
-        title = m.group(4).strip()
-        if sec not in seen_ts and title:
+        title = (m.group(2) or "").strip(" \t/-—–·、.")
+        if not title:
+            title = f"第{int(m.group(1))}首"
+        seen_ts.add(sec)
+        chapters.append({"time_sec": sec, "title": title, "index": int(m.group(1))})
+    if len(chapters) < 3:
+        fallback = re.compile(
+            r"(?:^|\s)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*[-—–·、.\s]*(.{1,40})",
+            re.M,
+        )
+        for m in fallback.finditer(raw):
+            sec = _clock_to_sec((m.group(1), m.group(2), m.group(3)))
+            title = (m.group(4) or "").strip()
+            if sec in seen_ts or not title or title.startswith("http"):
+                continue
             seen_ts.add(sec)
             chapters.append({"time_sec": sec, "title": title})
     chapters.sort(key=lambda x: x["time_sec"])
     return chapters if len(chapters) >= 3 else []
+
+
+def _extract_chapters_from_view(view_data: dict) -> list[dict]:
+    desc = view_data.get("desc") or ""
+    return _extract_chapters_from_text(desc)
+
+
+def _bili_top_comment_fetch(aid: int) -> tuple[str, str]:
+    """返回 (评论文本, 错误码)。err: '' | 'rate' | 'fail'。"""
+    if not aid:
+        return "", "fail"
+    try:
+        with _BILI.get(
+            "https://api.bilibili.com/x/v2/reply/main",
+            params={"oid": int(aid), "type": 1, "mode": 3, "ps": 1, "next": 0},
+            timeout=4.0,
+        ) as resp:
+            if resp.status_code in (412, 429):
+                return "", "rate"
+            if resp.status_code != 200:
+                return "", "fail"
+            body = resp.json()
+        code = int(body.get("code") or 0)
+        if code in (-799, -412, -352, -509):
+            return "", "rate"
+        if code != 0:
+            return "", "fail"
+        data = body.get("data") or {}
+        top = (data.get("top") or {}).get("upper") or {}
+        msg = ((top.get("content") or {}).get("message") or "").strip()
+        if msg:
+            return msg, ""
+        for rec in (data.get("top_replies") or [])[:1] + (data.get("replies") or [])[:1]:
+            msg = ((rec.get("content") or {}).get("message") or "").strip()
+            if msg:
+                return msg, ""
+        return "", ""
+    except Exception:
+        return "", "fail"
+
+
+def _bili_top_comment_text(aid: int) -> str:
+    text, _err = _bili_top_comment_fetch(aid)
+    return text
+
+
+def _match_chapter(chapters: list[dict], song: str) -> Optional[dict]:
+    song_n = re.sub(r"[\s《》\"'“”]+", "", (song or "")).strip()
+    if len(song_n) < 2 or not chapters:
+        return None
+    song_low = song_n.casefold()
+    song_py = _norm_pinyin(song_n)
+    best, best_score = None, 0.0
+    for ch in chapters:
+        title = re.sub(r"^(第?\d+首|[0-9]+[、.．])", "", ch.get("title") or "").strip()
+        if not title or title.startswith("第"):
+            continue
+        t_low = title.casefold()
+        if song_low == t_low or song_low in t_low or t_low in song_low:
+            return ch
+        t_py = _norm_pinyin(title)
+        if song_py and t_py and (song_py == t_py or song_py in t_py or t_py in song_py):
+            score = 0.9
+        else:
+            score = 0.0
+        if score > best_score:
+            best, best_score = ch, score
+    return best if best_score >= 0.9 else None
+
+
+def ensure_chapters_for_bvid(bvid: str, aid: int = 0, view_data: Optional[dict] = None) -> list[dict]:
+    """优先用曲库缓存，否则拉简介+置顶评论解析时间轴。"""
+    if not bvid:
+        return []
+    rec = SPACE_LIB.get_video(bvid)
+    cached = list((rec or {}).get("chapters") or [])
+    if len(cached) >= 3:
+        return cached
+    idx_rec = MEDIA_INDEX.get_by_bvid(bvid)
+    idx_ch = list((idx_rec or {}).get("chapters") or [])
+    if len(idx_ch) >= 3:
+        SPACE_LIB.put_chapters(bvid, idx_ch)
+        return idx_ch
+
+    _bili_ensure_cookies()
+    vdata = view_data
+    if vdata is None:
+        try:
+            with _BILI.get("https://api.bilibili.com/x/web-interface/view", params={"bvid": bvid}, timeout=4.0) as r_view:
+                body = r_view.json()
+            if body.get("code") == 0:
+                vdata = body.get("data") or {}
+        except Exception:
+            vdata = None
+    oid = aid or int((vdata or {}).get("aid") or 0) or _bvid_to_aid(bvid)
+    chapters = _extract_chapters_from_view(vdata or {})
+    comment_err = ""
+    if len(chapters) < 3:
+        text, comment_err = _bili_top_comment_fetch(oid)
+        chapters = _extract_chapters_from_text(text)
+    if len(chapters) >= 3:
+        SPACE_LIB.put_chapters(bvid, chapters, aid=oid)
+        MEDIA_INDEX.put_chapters(bvid, chapters)
+        print(f"📌 已缓存置顶评论时间轴 {bvid}: {len(chapters)} 首", flush=True)
+    else:
+        print(
+            f"📌 时间轴未写入 {bvid} aid={oid} comment_err={comment_err or 'empty'} n={len(chapters)}",
+            flush=True,
+        )
+    return chapters
 
 
 def _bili_search_raw(keyword: str) -> list[dict]:
@@ -1952,6 +2656,15 @@ def _register_stream_token(
     return token
 
 
+def set_stream_start_sec(token: str, start_sec: int):
+    if not token or start_sec < 0:
+        return
+    with _STREAM_LOCK:
+        meta = _STREAM_REGISTRY.get(token)
+        if meta:
+            meta["start_sec"] = int(start_sec)
+
+
 def _bili_resolve_bvid(
     bvid: str,
     intent: MusicIntent,
@@ -1961,6 +2674,8 @@ def _bili_resolve_bvid(
     known_duration: int = 0,
     trace: Optional[PerfTrace] = None,
     cancel_evt: Optional[threading.Event] = None,
+    expand_season: bool = False,
+    start_sec: int = 0,
 ) -> tuple[Optional[PlayResult], list[dict]]:
     """
     无全局锁解析指定 bvid：
@@ -1988,9 +2703,11 @@ def _bili_resolve_bvid(
             }]
         else:
             idx_rec = MEDIA_INDEX.get_by_bvid(bvid)
-            if idx_rec and idx_rec.get("cid") and (intent.mode == "single" or idx_rec.get("queue_items")):
-                if intent.mode != "single" and idx_rec.get("queue_items"):
-                    queue_items = list(idx_rec["queue_items"])
+            idx_queue = list((idx_rec or {}).get("queue_items") or [])
+            foreign_queue = any(it.get("bvid") and it.get("bvid") != bvid for it in idx_queue)
+            if idx_rec and idx_rec.get("cid") and not foreign_queue and (intent.mode == "single" or idx_queue):
+                if intent.mode != "single" and idx_queue:
+                    queue_items = idx_queue
                 else:
                     queue_items = [{
                         "bvid": bvid,
@@ -2000,6 +2717,8 @@ def _bili_resolve_bvid(
                         "part_index": 0,
                     }]
                 chapters = list(idx_rec.get("chapters") or [])
+                if len(chapters) < 3 and (len(queue_items) <= 1 or intent.mode == "artist_collection"):
+                    chapters = ensure_chapters_for_bvid(bvid)
             elif intent.mode == "single":
                 # 单曲模式优先走超轻量 /x/player/pagelist（~200字节），比 /view 快约 40%
                 t_view = time.monotonic()
@@ -2062,7 +2781,7 @@ def _bili_resolve_bvid(
                                 "duration": int(p.get("duration") or 0),
                                 "part_index": idx,
                             })
-                    elif ugc_season.get("sections"):
+                    elif expand_season and ugc_season.get("sections"):
                         eps = []
                         for sec in ugc_season.get("sections", []):
                             eps.extend(sec.get("episodes") or [])
@@ -2094,7 +2813,11 @@ def _bili_resolve_bvid(
                         if q["duration"] >= 30:
                             part_index = i
                             break
-                chapters = _extract_chapters_from_view(vdata) if len(queue_items) == 1 else []
+                chapters = []
+                if len(queue_items) <= 1 or intent.mode == "artist_collection":
+                    chapters = ensure_chapters_for_bvid(
+                        bvid, aid=int(vdata.get("aid") or 0), view_data=vdata,
+                    )
 
         if cancel_evt and cancel_evt.is_set():
             return None, queue_items
@@ -2164,6 +2887,7 @@ def _bili_resolve_bvid(
             "duration": cur["duration"],
             "bvid": cur["bvid"],
             "cid": cur["cid"],
+            "start_sec": max(0, int(start_sec or 0)),
         }
 
         token = _register_stream_token(
@@ -2197,6 +2921,7 @@ def _bili_resolve_bvid(
             codec=best_track.get("codecs", ""),
             bandwidth=int(best_track.get("bandwidth") or 0),
             token=token,
+            start_sec=max(0, int(start_sec or 0)),
         )
         # 写入 L3 长期本地索引
         MEDIA_INDEX.put(intent, res, queue_items)
@@ -2613,6 +3338,7 @@ def _resolve_intent_sync(
     pick_random_top: bool = True,
     trace: Optional[PerfTrace] = None,
     cancel_evt: Optional[threading.Event] = None,
+    start_sec: int = 0,
 ) -> tuple[Optional[PlayResult], list[dict], list[dict]]:
     skip_bvids = skip_bvids or set()
     if trace:
@@ -2626,25 +3352,98 @@ def _resolve_intent_sync(
 
     intents_to_check = [intent] + ([corrected_intent] if corrected_intent else [])
 
-    # ---- 1. L4 本地完整音频缓存 ----
+    def _l4_hit(it_chk: MusicIntent, include_user: bool, include_auto_cache: bool):
+        local = find_local_song(
+            it_chk.query, mode="single", version_pref=it_chk.version_pref,
+            include_user=include_user, include_auto_cache=include_auto_cache,
+        )
+        if not local:
+            return None
+        rel_url, song_title = local
+        if trace:
+            trace.cache_hit = True
+            trace.cache_level = "L4"
+            trace.source = "本地缓存"
+            trace.stream_mode = "local_file"
+            trace.token = urllib.parse.unquote(rel_url)
+            trace.t_url_ready = time.monotonic()
+            trace.state = "URL_READY"
+        return PlayResult(
+            ok=True, mode="single", query=it_chk.query, search_keyword=it_chk.search_keyword,
+            source="本地缓存", url=f"http://{get_lan_ip()}:{MUSIC_HTTP_PORT}/{rel_url}",
+            title=song_title, cached=True, cache_level="L4", token=urllib.parse.unquote(rel_url),
+        ), [], []
+
+    def _lib_chapter_play(it_chk: MusicIntent, rec: dict, hit_ch: dict, chs: list):
+        jump = start_sec if start_sec >= 3 else int(hit_ch.get("time_sec") or 0)
+        artist = it_chk.artist or ((rec.get("artists") or [""])[0])
+        col_intent = MusicIntent(
+            action="play", mode="artist_collection",
+            raw_text=it_chk.raw_text, query=f"{artist}的歌" if artist else it_chk.query,
+            artist=artist,
+            search_keyword=it_chk.search_keyword or (f"{artist} 经典歌曲合集" if artist else it_chk.query),
+        )
+        res, q_items = _bili_resolve_bvid(
+            rec["bvid"], col_intent, 0, 0,
+            rec.get("title", ""), int(rec.get("duration") or 0),
+            trace, cancel_evt, expand_season=False, start_sec=jump,
+        )
+        if not (res and res.ok):
+            return None
+        res.chapters = chs or res.chapters
+        res.start_sec = jump
+        res.cached = True
+        res.cache_level = "LIB"
+        if trace:
+            trace.cache_hit = True
+            trace.cache_level = "LIB"
+            trace.source = "B站"
+        print(f"📌 曲库点歌 {artist}《{hit_ch.get('title')}》 @{jump}s", flush=True)
+        return res, [rec], q_items
+
+    # ---- 1. L4 用户自有文件（不含自动缓存，避免搜错的歌挡住曲库） ----
     if intent.mode == "single" and not skip_bvids and intent.version_pref in ("", "original"):
         for it_chk in intents_to_check:
-            local = find_local_song(it_chk.query, mode="single", version_pref=it_chk.version_pref)
-            if local:
-                rel_url, song_title = local
-                if trace:
-                    trace.cache_hit = True
-                    trace.cache_level = "L4"
-                    trace.source = "本地缓存"
-                    trace.stream_mode = "local_file"
-                    trace.token = urllib.parse.unquote(rel_url)
-                    trace.t_url_ready = time.monotonic()
-                    trace.state = "URL_READY"
-                return PlayResult(
-                    ok=True, mode="single", query=it_chk.query, search_keyword=it_chk.search_keyword,
-                    source="本地缓存", url=f"http://{get_lan_ip()}:{MUSIC_HTTP_PORT}/{rel_url}",
-                    title=song_title, cached=True, cache_level="L4", token=urllib.parse.unquote(rel_url),
-                ), [], []
+            hit = _l4_hit(it_chk, include_user=True, include_auto_cache=False)
+            if hit:
+                return hit
+
+    # ---- 曲库时间轴按歌名命中（不搜 B 站） ----
+    if intent.mode == "single" and not skip_bvids:
+        for it_chk in intents_to_check:
+            song = (it_chk.song or "").strip()
+            if len(song) < 2:
+                continue
+            found = None
+            if it_chk.artist:
+                found = SPACE_LIB.lookup_song_chapter(it_chk.artist, song)
+                if not found:
+                    for rec in SPACE_LIB.lookup_artist(it_chk.artist):
+                        chs = ensure_chapters_for_bvid(rec.get("bvid") or "")
+                        hit_ch = _match_chapter(chs, song)
+                        if hit_ch:
+                            found = (rec, hit_ch, chs)
+                            break
+            if not found:
+                last = MEMORY.get_last_collection() or MEMORY.get_last_song() or {}
+                found = SPACE_LIB.lookup_song_by_title(
+                    song,
+                    prefer_bvid=last.get("bvid") or "",
+                    prefer_artist=last.get("artist") or it_chk.artist,
+                )
+            if not found:
+                continue
+            rec, hit_ch, chs = found
+            played = _lib_chapter_play(it_chk, rec, hit_ch, chs)
+            if played:
+                return played
+
+    # ---- L4 自动缓存 ----
+    if intent.mode == "single" and not skip_bvids and intent.version_pref in ("", "original"):
+        for it_chk in intents_to_check:
+            hit = _l4_hit(it_chk, include_user=False, include_auto_cache=True)
+            if hit:
+                return hit
 
     # ---- L1 当前会话直链缓存 ----
     if not skip_bvids:
@@ -2672,6 +3471,78 @@ def _resolve_intent_sync(
                             cid=int(meta.get("cid") or 0),
                             cached=True, cache_level="L1", token=token,
                         ), [], []
+
+    # ---- 指定 UP 合集曲库（跳过全站搜索，不展开 ugc_season） ----
+    lib_intent = None
+    if intent.mode == "artist_collection" and intent.artist:
+        lib_intent = intent
+    elif corrected_intent and corrected_intent.mode == "artist_collection" and corrected_intent.artist:
+        lib_intent = corrected_intent
+    if lib_intent:
+        hits = [
+            h for h in SPACE_LIB.lookup_artist(lib_intent.artist)
+            if h["bvid"] not in skip_bvids and not _is_bvid_failed(h["bvid"])
+        ]
+        if hits:
+            if pick_random_top and len(hits) >= 2:
+                chosen = random.choice(hits[: min(4, len(hits))])
+                hits = [chosen] + [h for h in hits if h["bvid"] != chosen["bvid"]]
+            for h in hits[:4]:
+                if cancel_evt and cancel_evt.is_set():
+                    return None, [], []
+                res, q_items = _bili_resolve_bvid(
+                    h["bvid"], lib_intent, 0, 0,
+                    h.get("title", ""), int(h.get("duration") or 0),
+                    trace, cancel_evt, expand_season=False, start_sec=start_sec,
+                )
+                if res and res.ok:
+                    res.cached = True
+                    res.cache_level = "LIB"
+                    if len(res.chapters or []) < 3:
+                        chs = ensure_chapters_for_bvid(h["bvid"])
+                        if chs:
+                            res.chapters = chs
+                    if trace:
+                        trace.cache_hit = True
+                        trace.cache_level = "LIB"
+                        trace.source = "B站"
+                    chs = res.chapters or []
+                    if len(chs) >= 3:
+                        jump = max(int(start_sec or 0), int(getattr(res, "start_sec", 0) or 0))
+                        idx = 0
+                        for i, c in enumerate(chs):
+                            if int(c.get("time_sec") or 0) <= jump:
+                                idx = i
+                            else:
+                                break
+                        song = re.sub(r"^(第?\d+首|[0-9]+[、.．])", "", chs[idx].get("title") or "").strip()
+                        print(
+                            f"📚 曲库命中 {lib_intent.artist}《{song or chs[idx].get('title')}》 [{idx + 1}/{len(chs)}]",
+                            flush=True,
+                        )
+                    else:
+                        print(f"📚 曲库命中 {lib_intent.artist}: {res.title}", flush=True)
+                    return res, hits, q_items
+
+    if intent.mode == "single" and intent.artist and intent.song and not skip_bvids:
+        for it_chk in intents_to_check:
+            if not it_chk.artist or not it_chk.song:
+                continue
+            hit = SPACE_LIB.lookup_single(it_chk.artist, it_chk.song)
+            if hit and hit.get("bvid") and not _is_bvid_failed(hit["bvid"]):
+                res, q_items = _bili_resolve_bvid(
+                    hit["bvid"], it_chk, 0, 0,
+                    hit.get("title", ""), int(hit.get("duration") or 0),
+                    trace, cancel_evt, expand_season=False,
+                )
+                if res and res.ok:
+                    res.cached = True
+                    res.cache_level = "LIB"
+                    if trace:
+                        trace.cache_hit = True
+                        trace.cache_level = "LIB"
+                        trace.source = "B站"
+                    return res, [hit], q_items
 
     # ---- 2. L3 历史成功播放索引（跳过搜索与视频详情） ----
     if not skip_bvids:
@@ -2767,9 +3638,12 @@ async def resolve_music_intent(
     pick_random_top: bool = True,
     trace: Optional[PerfTrace] = None,
     cancel_evt: Optional[threading.Event] = None,
+    start_sec: int = 0,
 ) -> tuple[Optional[PlayResult], list[dict], list[dict]]:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, _resolve_intent_sync, intent, skip_bvids, pick_random_top, trace, cancel_evt)
+    return await loop.run_in_executor(
+        None, _resolve_intent_sync, intent, skip_bvids, pick_random_top, trace, cancel_evt, start_sec,
+    )
 
 
 async def resolve_queue_part(bvid: str, intent: MusicIntent, part_index: int, trace: Optional[PerfTrace] = None) -> Optional[PlayResult]:

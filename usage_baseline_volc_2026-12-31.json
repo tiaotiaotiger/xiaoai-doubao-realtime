@@ -1,0 +1,86 @@
+{
+  "captured_at": "2026-12-31T10:33:00+08:00",
+  "source": "volcengine_console",
+  "url": "https://console.volcengine.com/finance/bill/survey",
+  "product": "豆包语音音量大模型",
+  "note": "账单概览截图可见行；表格右侧还有滚动条，可能仍有未入镜的计费项。单价按控制台原文记录。",
+  "official_bill": {
+    "items": [
+      {
+        "name": "API调用token-输入-音频",
+        "local_key": "input_audio_tokens",
+        "unit_price_yuan_per_token": 0.00008,
+        "unit_price_yuan_per_million": 80.0,
+        "usage_tokens": 13411
+      },
+      {
+        "name": "API调用token-输入-文本",
+        "local_key": "input_text_tokens",
+        "unit_price_yuan_per_token": 0.00001,
+        "unit_price_yuan_per_million": 10.0,
+        "usage_tokens": 228898
+      },
+      {
+        "name": "API调用token-输出-音频",
+        "local_key": "output_audio_tokens",
+        "unit_price_yuan_per_token": 0.0003,
+        "unit_price_yuan_per_million": 300.0,
+        "usage_tokens": 26364
+      },
+      {
+        "name": "API调用token-输出-文本cached",
+        "local_key": "cached_text_tokens",
+        "unit_price_yuan_per_token": 0.000005,
+        "unit_price_yuan_per_million": 5.0,
+        "usage_tokens": 68847
+      },
+      {
+        "name": "API调用token-输出-文本",
+        "local_key": "output_text_tokens",
+        "unit_price_yuan_per_token": 0.00008,
+        "unit_price_yuan_per_million": 80.0,
+        "usage_tokens": 4516
+      },
+      {
+        "name": "API调用token-输入-音频cached",
+        "local_key": "cached_audio_tokens",
+        "unit_price_yuan_per_token": 0.000005,
+        "unit_price_yuan_per_million": 5.0,
+        "usage_tokens": 8465
+      }
+    ],
+    "total_tokens": 350501,
+    "cost_yuan": 12.0189
+  },
+  "local_code_prices_yuan_per_million": {
+    "input_text_tokens": 10.0,
+    "input_audio_tokens": 80.0,
+    "cached_text_tokens": 5.0,
+    "cached_audio_tokens": 5.0,
+    "output_text_tokens": 80.0,
+    "output_audio_tokens": 300.0,
+    "note": "与官方文档及账单一致：输出音频 300 元/百万 = ¥0.0003/token。"
+  },
+  "local_docker_logs_at_capture": {
+    "note": "仅当前容器日志里能扫到的会话，重启会丢更早记录，远小于账号累计账单。",
+    "official_usage_events": {
+      "sessions": 13,
+      "turns": 17,
+      "tokens": {
+        "input_text_tokens": 11866,
+        "input_audio_tokens": 215,
+        "cached_text_tokens": 3328,
+        "cached_audio_tokens": 0,
+        "output_text_tokens": 367,
+        "output_audio_tokens": 1576
+      },
+      "total_tokens": 17352
+    },
+    "estimate_only_sessions": {
+      "sessions": 28,
+      "input_audio_tokens": 831,
+      "output_audio_tokens": 439,
+      "total_tokens": 1270
+    }
+  }
+}
