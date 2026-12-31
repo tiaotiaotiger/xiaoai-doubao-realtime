@@ -1576,6 +1576,19 @@ class DoubaoBridge:
 
         # 更新全局播放会话状态
         st = music_player.PLAY_STATE
+        prev_bvid = (st.current_result.bvid if st.current_result else "") or ""
+        prev_chs = list(st.chapters or [])
+        if len(res.chapters or []) < 3:
+            if res.bvid and res.bvid == prev_bvid and len(prev_chs) >= 3:
+                res.chapters = prev_chs
+            elif res.bvid:
+                rec = music_player.SPACE_LIB.get_video(res.bvid) or {}
+                chs = list(rec.get("chapters") or [])
+                if len(chs) < 3:
+                    idx_rec = music_player.MEDIA_INDEX.get_by_bvid(res.bvid)
+                    chs = list((idx_rec or {}).get("chapters") or [])
+                if len(chs) >= 3:
+                    res.chapters = chs
         st.current_intent = intent
         st.current_result = res
         if candidates:
@@ -1589,9 +1602,6 @@ class DoubaoBridge:
             "part_index": 0,
         }]
         st.queue_idx = res.part_index
-        jump = max(int(seek_sec or 0), int(getattr(res, "start_sec", 0) or 0))
-        if jump >= 3 and res.token:
-            music_player.set_stream_start_sec(res.token, jump)
         if intent.mode == "single" and len(res.chapters or []) >= 3:
             intent.mode = "artist_collection"
             trace.mode = "artist_collection"
@@ -1601,6 +1611,11 @@ class DoubaoBridge:
             if arts:
                 intent.artist = arts[0]
         st.chapters = res.chapters or []
+        jump = max(int(seek_sec or 0), int(getattr(res, "start_sec", 0) or 0))
+        if jump < 3 and st.chapters:
+            jump = int(st.chapters[0].get("time_sec") or 0)
+        if jump >= 3 and res.token:
+            music_player.set_stream_start_sec(res.token, jump)
         if jump > 0 and st.chapters:
             st.chapter_idx = max(
                 (i for i, c in enumerate(st.chapters) if int(c.get("time_sec") or 0) <= jump),
@@ -1762,18 +1777,25 @@ class DoubaoBridge:
         await self._reset_speaker_idle(reason)
 
     async def _continue_after_playlist_end(self):
-        """当前精选/时间轴歌单自然播完后，先换同一歌手下一期，没有则随机下一张曲库歌单。"""
+        """当前精选/时间轴歌单自然播完后，先换同一歌手下一期，没有则随机下一张曲库歌单，都从第一首起播。"""
         st = music_player.PLAY_STATE
         if self._manual_stop_or_pause or st.is_paused:
             await self._on_playback_truly_ended("stopped")
             return
         skip: set[str] = set()
-        if st.current_result and st.current_result.bvid:
-            skip.add(st.current_result.bvid)
+        cur_bvid = (st.current_result.bvid if st.current_result else "") or ""
+        if cur_bvid:
+            skip.add(cur_bvid)
         artist = ((st.current_intent.artist if st.current_intent else "") or "").strip()
         more = []
         if artist:
-            more = [h for h in music_player.SPACE_LIB.lookup_artist(artist) if (h.get("bvid") or "") not in skip]
+            hits = music_player.SPACE_LIB.lookup_artist(artist)
+            idx = next((i for i, h in enumerate(hits) if (h.get("bvid") or "") == cur_bvid), -1)
+            if idx >= 0:
+                more = hits[idx + 1:]
+                skip = {h.get("bvid") for h in hits[: idx + 1] if h.get("bvid")}
+            else:
+                more = [h for h in hits if (h.get("bvid") or "") not in skip]
         try:
             if more:
                 print(f"🔁 歌单播完，继续播放 {artist} 下一期", flush=True)
@@ -1785,7 +1807,8 @@ class DoubaoBridge:
                     search_keyword=(prev.search_keyword if prev else "") or f"{artist} 经典歌曲合集",
                 )
                 res = await self.play_music_intent(
-                    intent, skip_bvids=skip, pick_random_top=True, announce_searching=False,
+                    intent, skip_bvids=skip, pick_random_top=False,
+                    announce_searching=False, seek_sec=0,
                 )
             else:
                 print("🔁 歌单播完，随机下一张曲库歌单", flush=True)
@@ -1915,7 +1938,7 @@ class DoubaoBridge:
             asyncio.create_task(self.speak_xiaohe(vkey))
             return {"ok": True, "control": ctrl, "play_mode": st.play_mode}
 
-        # 5b. 换一首：再随机一位歌手、随机一首，随后按该精选顺序播
+        # 5b. 换一首：再随机一张歌单，从第一首起播，随后按该精选顺序播
         if ctrl == "shuffle_track":
             return await self.play_music_intent(
                 music_player.MusicIntent(action="play", mode="library_radio", raw_text=intent.raw_text, query="随机播放"),
@@ -1978,7 +2001,8 @@ class DoubaoBridge:
                 if not base_intent:
                     asyncio.create_task(self.speak_xiaohe("no_next_single"))
                     return {"ok": False, "control": ctrl, "reason": "no_collection_for_chapter"}
-                print(f"⏭️ 时间轴切歌 -> {target_ch['title']} ({target_ch['time_sec']}s)", flush=True)
+                st.chapter_idx = nxt_ch
+                print(f"⏭️ 时间轴切歌 {st.format_now_playing()}", flush=True)
                 return await self.play_music_intent(
                     base_intent, pick_random_top=False,
                     seek_sec=int(target_ch["time_sec"]), announce_searching=True,
